@@ -1,6 +1,7 @@
 // 本文件使用 Node.js 内置测试 API 验证认证、数据隔离、收藏管理和正文转换主流程。
 
 const assert = require('node:assert/strict');
+const dns = require('node:dns');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -8,6 +9,10 @@ const test = require('node:test');
 const session = require('express-session');
 const { createApp } = require('../src/app');
 const { FetchError, assertPublicUrl, extractMarkdown, fetchAndExtract, normalizeUrl } = require('../src/fetcher');
+
+test('抓取运行时优先使用 IPv4 DNS 结果', () => {
+  assert.equal(dns.getDefaultResultOrder(), 'ipv4first');
+});
 
 /** 创建一组带 Cookie 保存能力的测试客户端。 */
 function createClient(baseUrl) {
