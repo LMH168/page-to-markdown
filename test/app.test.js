@@ -1,0 +1,166 @@
+// 本文件使用 Node.js 内置测试 API 验证认证、数据隔离、收藏管理和正文转换主流程。
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const session = require('express-session');
+const { createApp } = require('../src/app');
+const { FetchError, assertPublicUrl, extractMarkdown, normalizeUrl } = require('../src/fetcher');
+
+/** 创建一组带 Cookie 保存能力的测试客户端。 */
+function createClient(baseUrl) {
+  let cookie = '';
+  return {
+    async request(route, options = {}) {
+      const headers = { ...(options.body ? { 'content-type': 'application/json' } : {}), ...(options.headers || {}) };
+      if (cookie) headers.cookie = cookie;
+      const response = await fetch(new URL(route, baseUrl), { ...options, headers });
+      const setCookie = response.headers.get('set-cookie');
+      if (setCookie) cookie = setCookie.split(';')[0];
+      const body = response.status === 204 ? null : await response.json().catch(() => null);
+      return { response, body };
+    },
+    get cookie() { return cookie; },
+  };
+}
+
+/** 启动临时测试服务，避免测试写入开发数据库。 */
+async function startTestServer() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'page-to-markdown-'));
+  const app = createApp({
+    dbPath: path.join(directory, 'app.sqlite'),
+    sessionDbPath: path.join(directory, 'sessions.sqlite'),
+    inviteCode: 'test-invite',
+    sessionSecret: 'test-session-secret',
+    sessionStore: new session.MemoryStore(),
+    fetchAndExtract: async (url) => {
+      if (url.includes('failed.example')) throw new FetchError('正文提取失败', { code: 'EXTRACTION_FAILED', title: '失败页面' });
+      return { title: '示例文章', markdown: '# 示例正文\n\n这是测试内容。', finalUrl: url };
+    },
+  });
+  const server = await new Promise((resolve) => {
+    const instance = app.listen(0, () => resolve(instance));
+  });
+  const address = server.address();
+  return {
+    app,
+    server,
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    directory,
+    async close(remove = true) {
+      await new Promise((resolve) => server.close(resolve));
+      app.locals.close();
+      if (remove) fs.rmSync(directory, { recursive: true, force: true });
+    },
+  };
+}
+
+test('认证、用户隔离、收藏管理和持久化主流程', async (t) => {
+  const service = await startTestServer();
+  let serviceClosed = false;
+  t.after(() => (serviceClosed ? undefined : service.close()));
+  const userA = createClient(service.baseUrl);
+  const userB = createClient(service.baseUrl);
+
+  let result = await userA.request('/api/bookmarks');
+  assert.equal(result.response.status, 401);
+
+  result = await userA.request('/api/auth/register', { method: 'POST', body: JSON.stringify({ username: '用户一', password: 'password-1', inviteCode: 'test-invite' }) });
+  assert.equal(result.response.status, 201);
+  assert.equal(result.body.user.username, '用户一');
+
+  result = await userA.request('/api/categories');
+  assert.equal(result.response.status, 200);
+  assert.equal(result.body.categories[0].name, '未分类');
+  const categoryResult = await userA.request('/api/categories', { method: 'POST', body: JSON.stringify({ name: '技术' }) });
+  assert.equal(categoryResult.response.status, 201);
+  const categoryId = categoryResult.body.category.id;
+
+  result = await userA.request('/api/bookmarks', { method: 'POST', body: JSON.stringify({ url: 'https://example.com/article', categoryId, tags: ['Node', 'Node', '教程'] }) });
+  assert.equal(result.response.status, 201);
+  assert.equal(result.body.bookmark.fetchStatus, 'success');
+  assert.deepEqual(result.body.bookmark.tags.sort(), ['Node', '教程'].sort());
+  const bookmarkId = result.body.bookmark.id;
+
+  result = await userA.request('/api/bookmarks', { method: 'POST', body: JSON.stringify({ url: 'https://example.com/article' }) });
+  assert.equal(result.response.status, 409);
+  assert.equal(result.body.error.code, 'DUPLICATE_URL');
+
+  result = await userA.request(`/api/bookmarks/${bookmarkId}`, { method: 'PATCH', body: JSON.stringify({ title: '修改后的标题', markdown: '# 安全标题\n<script>alert(1)</script>', categoryId, tags: ['安全'] }) });
+  assert.equal(result.response.status, 200);
+  assert.ok(!result.body.bookmark.renderedHtml.includes('<script>'));
+
+  result = await userA.request('/api/bookmarks?q=修改后的标题');
+  assert.equal(result.body.bookmarks.length, 1);
+  assert.equal(result.body.bookmarks[0].id, bookmarkId);
+
+  result = await userA.request('/api/bookmarks/99999');
+  assert.equal(result.response.status, 404);
+
+  result = await userB.request('/api/auth/register', { method: 'POST', body: JSON.stringify({ username: '用户二', password: 'password-2', inviteCode: 'test-invite' }) });
+  assert.equal(result.response.status, 201);
+  result = await userB.request('/api/bookmarks');
+  assert.equal(result.body.bookmarks.length, 0);
+  result = await userB.request(`/api/bookmarks/${bookmarkId}`);
+  assert.equal(result.response.status, 404);
+
+  result = await userA.request('/api/bookmarks', { method: 'POST', body: JSON.stringify({ url: 'https://failed.example/article' }) });
+  assert.equal(result.response.status, 201);
+  assert.equal(result.body.bookmark.fetchStatus, 'failed');
+  assert.equal(result.body.bookmark.title, '失败页面');
+
+  result = await userA.request('/api/bookmarks', { method: 'POST', body: JSON.stringify({ url: 'file:///etc/passwd' }) });
+  assert.equal(result.response.status, 422);
+  assert.equal(result.body.error.code, 'INVALID_PROTOCOL');
+
+  result = await userA.request(`/api/categories/${categoryId}`, { method: 'DELETE' });
+  assert.equal(result.response.status, 204);
+  result = await userA.request(`/api/bookmarks/${bookmarkId}`);
+  assert.equal(result.body.bookmark.categoryName, '未分类');
+
+  const directory = service.directory;
+  await service.close(false);
+  serviceClosed = true;
+  const reopened = await startTestServerWithDirectory(directory);
+  t.after(() => reopened.close());
+  const restoredClient = createClient(reopened.baseUrl);
+  result = await restoredClient.request('/api/auth/login', { method: 'POST', body: JSON.stringify({ username: '用户一', password: 'password-1' }) });
+  assert.equal(result.response.status, 200);
+  result = await restoredClient.request('/api/bookmarks');
+  assert.equal(result.body.bookmarks.length, 2);
+});
+
+/** 让持久化断言使用同一临时目录；测试服务关闭后路径仍可复用。 */
+async function startTestServerWithDirectory(directory) {
+  const app = createApp({
+    dbPath: path.join(directory, 'app.sqlite'),
+    sessionDbPath: path.join(directory, 'sessions.sqlite'),
+    inviteCode: 'test-invite',
+    sessionSecret: 'test-session-secret',
+    sessionStore: new session.MemoryStore(),
+    fetchAndExtract: async (url) => ({ title: '示例文章', markdown: '# 示例正文', finalUrl: url }),
+  });
+  const server = await new Promise((resolve) => {
+    const instance = app.listen(0, () => resolve(instance));
+  });
+  const address = server.address();
+  return {
+    app,
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    async close() {
+      await new Promise((resolve) => server.close(resolve));
+      app.locals.close();
+      fs.rmSync(directory, { recursive: true, force: true });
+    },
+  };
+}
+
+test('网址规范化、正文提取和内网地址拦截', async () => {
+  const normalized = normalizeUrl('HTTPS://Example.COM:443/article#part');
+  assert.equal(normalized.url, 'https://example.com/article');
+  const extracted = extractMarkdown('<html><head><title>测试标题</title></head><body><article><h1>正文标题</h1><p>正文内容</p></article></body></html>', normalized.url);
+  assert.match(extracted.markdown, /正文内容/);
+  await assert.rejects(() => assertPublicUrl('http://127.0.0.1/'), (error) => error.code === 'PRIVATE_IP');
+});

@@ -1,0 +1,27 @@
+{
+  "name": "page-to-markdown",
+  "version": "0.1.0",
+  "private": true,
+  "description": "多用户网址收藏夹 Web 应用",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "node --watch src/server.js",
+    "start": "node src/server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@mozilla/readability": "^0.6.0",
+    "bcryptjs": "^3.0.2",
+    "better-sqlite3": "^11.10.0",
+    "better-sqlite3-session-store": "^0.1.0",
+    "express": "^5.1.0",
+    "express-session": "^1.18.2",
+    "jsdom": "^26.1.0",
+    "marked": "^15.0.12",
+    "sanitize-html": "^2.17.0",
+    "turndown": "^7.2.0"
+  }
+}
