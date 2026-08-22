@@ -1,0 +1,232 @@
+# 本文件在 main 分支更新后测试、构建镜像并通过 SSH 部署到 ECS。
+
+name: 部署到 ECS
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+# 同一服务器只能执行一个部署，后续提交排队等待，避免 Compose 状态互相覆盖。
+concurrency:
+  group: page-to-markdown-production
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  DEPLOY_ROOT: /opt/page-to-markdown-deploy
+  APP_ROOT: /opt/page-to-markdown
+
+jobs:
+  verify:
+    name: 测试与静态检查
+    runs-on: ubuntu-latest
+    steps:
+      - name: 获取代码
+        uses: actions/checkout@v4
+
+      - name: 使用 Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 运行自动化测试
+        run: npm test
+
+      - name: 检查 JavaScript 语法
+        run: node -c public/app.js
+
+      - name: 检查补丁格式
+        run: git diff --check
+
+  build:
+    name: 构建并发布镜像
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      sha_tag: ${{ steps.meta.outputs.sha_tag }}
+      main_tag: ${{ steps.meta.outputs.main_tag }}
+    steps:
+      - name: 获取代码
+        uses: actions/checkout@v4
+
+      - name: 计算镜像地址
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          repository_lower=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          image="$REGISTRY/$repository_lower"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=$image:sha-$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "main_tag=$image:main" >> "$GITHUB_OUTPUT"
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 构建并推送 Docker 镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.sha_tag }}
+            ${{ steps.meta.outputs.main_tag }}
+
+  deploy:
+    name: 部署并检查服务
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      APP_IMAGE: ${{ needs.build.outputs.sha_tag }}
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+      GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+      GHCR_USERNAME: ${{ github.repository_owner }}
+    steps:
+      - name: 获取部署配置
+        uses: actions/checkout@v4
+
+      - name: 校验并准备 SSH
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_HOST" || { echo "缺少 DEPLOY_HOST" >&2; exit 1; }
+          test -n "$DEPLOY_USER" || { echo "缺少 DEPLOY_USER" >&2; exit 1; }
+          test -n "$DEPLOY_SSH_KEY" || { echo "缺少 DEPLOY_SSH_KEY" >&2; exit 1; }
+          test -n "$DEPLOY_KNOWN_HOSTS" || { echo "缺少 DEPLOY_KNOWN_HOSTS" >&2; exit 1; }
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/page-to-markdown-deploy"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/page-to-markdown-deploy" "$HOME/.ssh/known_hosts"
+
+      - name: 上传固定 Compose 配置
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$DEPLOY_USER@$DEPLOY_HOST"
+          ssh -p "$DEPLOY_PORT" -i "$HOME/.ssh/page-to-markdown-deploy" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" \
+            "mkdir -p '$DEPLOY_ROOT'"
+          scp -P "$DEPLOY_PORT" -i "$HOME/.ssh/page-to-markdown-deploy" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            deploy/docker-compose.server.yml "$target:$DEPLOY_ROOT/docker-compose.yml"
+
+      - name: 登录服务器上的 GHCR
+        if: env.GHCR_READ_TOKEN != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$DEPLOY_USER@$DEPLOY_HOST"
+          # Token 通过 SSH 标准输入传输，不出现在命令参数或 Actions 日志中。
+          printf '%s' "$GHCR_READ_TOKEN" | ssh -p "$DEPLOY_PORT" \
+            -i "$HOME/.ssh/page-to-markdown-deploy" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" \
+            "mkdir -p '$DEPLOY_ROOT/.docker' && chmod 700 '$DEPLOY_ROOT/.docker' && DOCKER_CONFIG='$DEPLOY_ROOT/.docker' docker login '$REGISTRY' -u '$GHCR_USERNAME' --password-stdin"
+
+      - name: 拉取镜像并滚动更新
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$DEPLOY_USER@$DEPLOY_HOST"
+          remote_env="APP_IMAGE=$(printf '%q' "$APP_IMAGE") DEPLOY_ROOT=$(printf '%q' "$DEPLOY_ROOT") APP_ROOT=$(printf '%q' "$APP_ROOT")"
+          ssh -p "$DEPLOY_PORT" -i "$HOME/.ssh/page-to-markdown-deploy" \
+            -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" \
+            "$remote_env bash -s" <<'REMOTE_SCRIPT'
+          set -Eeuo pipefail
+
+          compose_file="$DEPLOY_ROOT/docker-compose.yml"
+          state_file="$DEPLOY_ROOT/current-image"
+          previous_state_file="$DEPLOY_ROOT/previous-image"
+          docker_config="$DEPLOY_ROOT/.docker"
+          compose=(docker compose --project-name page-to-markdown -f "$compose_file")
+          native_was_active=0
+          previous_image=""
+          deployment_succeeded=0
+
+          # 无论部署在哪一步失败，都清理临时凭证；首次切换失败时恢复原生服务。
+          cleanup() {
+            if test -d "$docker_config"; then
+              rm -rf "$docker_config"
+            fi
+            if [ "$deployment_succeeded" -eq 0 ] && [ "$native_was_active" -eq 1 ]; then
+              container_running=$(docker inspect page-to-markdown --format '{{.State.Running}}' 2>/dev/null || true)
+              if [ "$container_running" != "true" ]; then
+                systemctl enable --now page-to-markdown || true
+              fi
+            fi
+          }
+          trap cleanup EXIT
+
+          test -f "$compose_file" || { echo "服务器缺少固定 Compose 配置" >&2; exit 1; }
+          test -f "$APP_ROOT/.env" || { echo "服务器缺少 $APP_ROOT/.env" >&2; exit 1; }
+          mkdir -p "$APP_ROOT/data" "$DEPLOY_ROOT"
+
+          if systemctl is-active --quiet page-to-markdown 2>/dev/null; then
+            native_was_active=1
+            # 首次切换时停止旧的 systemd 进程，避免占用 Docker 的 3000 端口。
+            systemctl disable --now page-to-markdown
+          fi
+
+          if test -s "$state_file"; then
+            previous_image=$(sed -n '1p' "$state_file")
+          else
+            previous_image=$(docker inspect page-to-markdown --format '{{.Config.Image}}' 2>/dev/null || true)
+          fi
+
+          export APP_IMAGE
+          mkdir -p "$docker_config"
+          chmod 700 "$docker_config"
+          export DOCKER_CONFIG="$docker_config"
+          "${compose[@]}" pull app
+          "${compose[@]}" up -d --force-recreate --remove-orphans app
+
+          healthy=0
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent --show-error --max-time 5 http://127.0.0.1:3000/api/health >/dev/null; then
+              healthy=1
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$healthy" -ne 1 ]; then
+            echo "新版本健康检查失败，开始回滚。" >&2
+            if test -n "$previous_image"; then
+              APP_IMAGE="$previous_image" "${compose[@]}" up -d --force-recreate --remove-orphans app || true
+            else
+              "${compose[@]}" down --remove-orphans || true
+              if [ "$native_was_active" -eq 1 ]; then
+                systemctl enable --now page-to-markdown || true
+              fi
+            fi
+            exit 1
+          fi
+
+          if test -n "$previous_image"; then
+            printf '%s\n' "$previous_image" > "$previous_state_file"
+          fi
+          printf '%s\n' "$APP_IMAGE" > "$state_file"
+          deployment_succeeded=1
+          echo "部署成功：$APP_IMAGE"
+          REMOTE_SCRIPT
+
+      - name: 清理本地 SSH 文件
+        if: always()
+        run: rm -f "$HOME/.ssh/page-to-markdown-deploy" "$HOME/.ssh/known_hosts"
