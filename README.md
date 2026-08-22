@@ -35,9 +35,15 @@ npm test
 ```bash
 useradd --create-home --shell /bin/bash actions
 usermod -aG docker actions
+groupadd --system page-to-markdown || true
+usermod -aG page-to-markdown actions
 mkdir -p /opt/actions-runner/page-to-markdown
 mkdir -p /opt/page-to-markdown-deploy /opt/page-to-markdown/data
 chown -R actions:actions /opt/actions-runner/page-to-markdown /opt/page-to-markdown-deploy /opt/page-to-markdown/data
+chown root:page-to-markdown /opt/page-to-markdown/.env
+chmod 640 /opt/page-to-markdown/.env
+chown root:page-to-markdown /opt/page-to-markdown/data
+chmod 770 /opt/page-to-markdown/data
 ```
 
 在 GitHub 仓库的 `Settings -> Actions -> Runners -> New self-hosted runner` 中选择 Linux x64，复制页面提供的下载、解压和配置命令。配置时使用以下标签：
@@ -70,7 +76,7 @@ visudo -cf /etc/sudoers.d/page-to-markdown-actions
 服务器还需要准备：
 
 - `/opt/page-to-markdown/.env`：邀请码、Session Secret 等配置，只保存在服务器。
-- `/opt/page-to-markdown/data`：SQLite 数据和会话数据库目录，并允许 `actions` 用户访问。
+- `/opt/page-to-markdown/data`：SQLite 数据和会话数据库目录，目录组为 `page-to-markdown` 且权限允许 `actions` 用户访问。
 - Docker、Docker Compose 和可用的 `curl`。
 
 GHCR 镜像公开时不需要额外 Secret；如果改为私有镜像，再配置 `GHCR_READ_TOKEN` 和 `GHCR_USERNAME`。迁移到 self-hosted Runner 后，可以删除旧 SSH 部署使用的 `DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_PORT`、`DEPLOY_SSH_KEY` 和 `DEPLOY_KNOWN_HOSTS` Secrets。
