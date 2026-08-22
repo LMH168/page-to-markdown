@@ -1,6 +1,10 @@
 # page-to-markdown
 一个可运行的「网址收藏夹」Web 应用/浏览器插件：用户贴入一个网址即可收藏，并能把该网页的正文提取出来、转成 Markdown 保存，方便日后查阅整理管理。
 
+## 在线预览
+
+[打开在线预览](http://8.138.100.22:3000)（当前为 HTTP 访问，注册需要邀请码）。
+
 ## 当前版本
 
 当前实现为多用户 Web 应用 MVP：支持邀请码注册、私有收藏、分类、标签、关键词搜索、正文提取和 Markdown 阅读。浏览器插件、HTTPS 和自动备份暂不包含在本版本中。生产部署由 Issue #7、Issue #9 的 GitHub Actions、GHCR、Docker Compose 和 ECS self-hosted Runner 流程负责。
