@@ -79,6 +79,8 @@
                   <a id="detailUrl" class="source-link" target="_blank" rel="noreferrer"></a>
                 </div>
                 <div class="detail-actions">
+                  <button id="exportDirectoryButton" class="button button-quiet" type="button">导出目录</button>
+                  <button id="exportButton" class="button button-primary" type="button">导出 MD</button>
                   <button id="refetchButton" class="button button-quiet" type="button">重新抓取</button>
                   <button id="deleteButton" class="button button-danger" type="button">删除</button>
                 </div>
@@ -98,6 +100,37 @@
         </div>
       </section>
     </main>
+
+    <!-- 导出流程使用原生 dialog，确保用户明确选择保存、覆盖和降级行为。 -->
+    <dialog id="unsavedExportDialog" class="export-dialog">
+      <h2>存在未保存修改</h2>
+      <p>当前详情页有尚未保存的修改，请选择导出方式。</p>
+      <div class="dialog-actions">
+        <button class="button button-primary" type="button" data-dialog-value="save">保存并导出</button>
+        <button class="button button-quiet" type="button" data-dialog-value="current">仅导出当前内容</button>
+        <button class="button button-quiet" type="button" data-dialog-value="cancel">取消</button>
+      </div>
+    </dialog>
+
+    <dialog id="fileConflictDialog" class="export-dialog">
+      <h2>文件已存在</h2>
+      <p id="fileConflictMessage">目标目录中已经存在同名文件。</p>
+      <div class="dialog-actions">
+        <button class="button button-primary" type="button" data-dialog-value="overwrite">覆盖</button>
+        <button class="button button-quiet" type="button" data-dialog-value="rename">自动重命名</button>
+        <button class="button button-quiet" type="button" data-dialog-value="cancel">取消</button>
+      </div>
+    </dialog>
+
+    <dialog id="directoryPermissionDialog" class="export-dialog">
+      <h2>无法写入导出目录</h2>
+      <p>目录授权已失效或当前浏览器不支持直接写入，请选择后续操作。</p>
+      <div class="dialog-actions">
+        <button class="button button-primary" type="button" data-dialog-value="choose">重新选择目录</button>
+        <button class="button button-quiet" type="button" data-dialog-value="download">普通下载</button>
+        <button class="button button-quiet" type="button" data-dialog-value="cancel">取消</button>
+      </div>
+    </dialog>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
   </body>

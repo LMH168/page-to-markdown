@@ -7,7 +7,7 @@ const path = require('node:path');
 const test = require('node:test');
 const session = require('express-session');
 const { createApp } = require('../src/app');
-const { FetchError, assertPublicUrl, extractMarkdown, normalizeUrl } = require('../src/fetcher');
+const { FetchError, assertPublicUrl, extractMarkdown, fetchAndExtract, normalizeUrl } = require('../src/fetcher');
 
 /** 创建一组带 Cookie 保存能力的测试客户端。 */
 function createClient(baseUrl) {
@@ -95,6 +95,14 @@ test('认证、用户隔离、收藏管理和持久化主流程', async (t) => {
   result = await userA.request('/api/bookmarks?q=修改后的标题');
   assert.equal(result.body.bookmarks.length, 1);
   assert.equal(result.body.bookmarks[0].id, bookmarkId);
+  assert.equal(result.body.bookmarks[0].markdown, undefined);
+
+  const longMarkdown = `# 长正文\n\n${'这是一段用于验证长内容预览截断的文本。'.repeat(20000)}`;
+  result = await userA.request(`/api/bookmarks/${bookmarkId}`, { method: 'PATCH', body: JSON.stringify({ markdown: longMarkdown, categoryId, tags: ['安全'] }) });
+  assert.equal(result.response.status, 200);
+  assert.equal(result.body.bookmark.renderedTruncated, true);
+  assert.equal(result.body.bookmark.renderedPreviewLimit, 120000);
+  assert.ok(result.body.bookmark.renderedHtml.length < 300000);
 
   result = await userA.request('/api/bookmarks/99999');
   assert.equal(result.response.status, 404);
@@ -163,4 +171,24 @@ test('网址规范化、正文提取和内网地址拦截', async () => {
   const extracted = extractMarkdown('<html><head><title>测试标题</title></head><body><article><h1>正文标题</h1><p>正文内容</p></article></body></html>', normalized.url);
   assert.match(extracted.markdown, /正文内容/);
   await assert.rejects(() => assertPublicUrl('http://127.0.0.1/'), (error) => error.code === 'PRIVATE_IP');
+});
+
+test('首屏为空时可抓取同源脚本声明的动态章节', async () => {
+  const resources = new Map([
+    ['https://example.com/', '<html><head><title>动态教程</title></head><body><main id="contentBody"></main><script src="/main.js"></script></body></html>'],
+    ['https://example.com/main.js', "const chapters = [{ file: 'chapters/one.html' }, { file: 'chapters/two.html' }];"],
+    ['https://example.com/chapters/one.html', '<h1>第一章</h1><p>第一章正文内容。</p>'],
+    ['https://example.com/chapters/two.html', '<h1>第二章</h1><p>第二章正文内容。</p>'],
+  ]);
+  const mockFetch = async (url) => {
+    const body = resources.get(String(url));
+    if (!body) return new Response('Not Found', { status: 404, headers: { 'content-type': 'text/plain' } });
+    const contentType = String(url).endsWith('.js') ? 'application/javascript' : 'text/html';
+    return new Response(body, { status: 200, headers: { 'content-type': contentType } });
+  };
+
+  const result = await fetchAndExtract('https://example.com/', mockFetch);
+  assert.equal(result.title, '动态教程');
+  assert.match(result.markdown, /第一章正文内容/);
+  assert.match(result.markdown, /第二章正文内容/);
 });

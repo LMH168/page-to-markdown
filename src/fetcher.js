@@ -9,6 +9,9 @@ const TurndownService = require('turndown');
 const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_REDIRECTS = 3;
+const MAX_DISCOVERED_DOCUMENTS = 32;
+const MAX_DISCOVERED_TOTAL_BYTES = 5 * 1024 * 1024;
+const DYNAMIC_CONTENT_MIN_MARKDOWN_LENGTH = 300;
 
 class FetchError extends Error {
   constructor(message, options = {}) {
@@ -121,9 +124,9 @@ async function readResponseText(response) {
 }
 
 /**
- * 抓取网页 HTML，手动处理重定向以便每一跳都重新执行 SSRF 检查。
+ * 抓取一个文本资源，手动处理重定向以便每一跳都重新执行 SSRF 检查。
  */
-async function fetchHtml(inputUrl, fetchImpl = globalThis.fetch) {
+async function fetchTextResource(inputUrl, fetchImpl = globalThis.fetch) {
   let currentUrl = normalizeUrl(inputUrl).url;
   for (let redirectCount = 0; redirectCount <= MAX_REDIRECTS; redirectCount += 1) {
     await assertPublicUrl(currentUrl);
@@ -150,13 +153,100 @@ async function fetchHtml(inputUrl, fetchImpl = globalThis.fetch) {
       continue;
     }
     if (!response.ok) throw new FetchError(`网页返回 HTTP ${response.status}`, { code: 'HTTP_ERROR' });
-    const contentType = response.headers.get('content-type') || '';
-    if (contentType && !/text\/html|application\/xhtml\+xml/i.test(contentType)) {
-      throw new FetchError('目标内容不是 HTML 网页', { code: 'NOT_HTML' });
-    }
-    return { html: await readResponseText(response), finalUrl: currentUrl };
+    return {
+      text: await readResponseText(response),
+      contentType: response.headers.get('content-type') || '',
+      finalUrl: currentUrl,
+    };
   }
   throw new FetchError('网页重定向失败', { code: 'TOO_MANY_REDIRECTS' });
+}
+
+/**
+ * 抓取网页 HTML，并拒绝非 HTML 响应。
+ */
+async function fetchHtml(inputUrl, fetchImpl = globalThis.fetch) {
+  const result = await fetchTextResource(inputUrl, fetchImpl);
+  if (result.contentType && !/text\/html|application\/xhtml\+xml/i.test(result.contentType)) {
+    throw new FetchError('目标内容不是 HTML 网页', { code: 'NOT_HTML' });
+  }
+  return { html: result.text, finalUrl: result.finalUrl };
+}
+
+/**
+ * 从脚本中找出同源的 HTML/Markdown 内容文件，兼容常见的静态 SPA 章节目录写法。
+ */
+function findContentReferences(sources, baseUrl) {
+  const references = new Set();
+  const pattern = /(?:file|src|url)\s*:\s*['"]([^'"]+\.(?:html?|md)(?:\?[^'"]*)?)['"]|fetch\s*\(\s*['"]([^'"]+\.(?:html?|md)(?:\?[^'"]*)?)['"]/gi;
+  for (const source of sources) {
+    let match;
+    while ((match = pattern.exec(source)) !== null) {
+      const candidate = match[1] || match[2];
+      try {
+        const resolved = new URL(candidate, baseUrl);
+        if (resolved.origin === new URL(baseUrl).origin && ['http:', 'https:'].includes(resolved.protocol)) {
+          references.add(resolved.href);
+        }
+      } catch {
+        // 忽略脚本中的无效字符串，不能因为一个引用影响整个网页抓取。
+      }
+    }
+  }
+  return [...references].slice(0, MAX_DISCOVERED_DOCUMENTS);
+}
+
+/**
+ * 当首屏正文为空时，读取同源脚本声明的内容文件，解决静态 SPA 的动态正文抓取问题。
+ */
+async function discoverDynamicHtml(initialHtml, baseUrl, fetchImpl) {
+  const dom = new JSDOM(initialHtml, { url: baseUrl });
+  const sources = [...dom.window.document.querySelectorAll('script')]
+    .map((script) => script.textContent || '')
+    .filter(Boolean);
+  const scriptUrls = [...dom.window.document.querySelectorAll('script[src]')]
+    .map((script) => {
+      try {
+        const url = new URL(script.getAttribute('src'), baseUrl);
+        return url.origin === new URL(baseUrl).origin ? url.href : null;
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+
+  for (const scriptUrl of scriptUrls) {
+    try {
+      const script = await fetchTextResource(scriptUrl, fetchImpl);
+      sources.push(script.text);
+    } catch {
+      // 外部脚本不是正文，单个脚本失败时继续尝试其他脚本。
+    }
+  }
+
+  const references = findContentReferences(sources, baseUrl);
+  if (!references.length) return null;
+
+  const documents = [];
+  let totalBytes = 0;
+  for (const reference of references) {
+    try {
+      const result = await fetchHtml(reference, fetchImpl);
+      const bytes = Buffer.byteLength(result.html, 'utf8');
+      if (totalBytes + bytes > MAX_DISCOVERED_TOTAL_BYTES) break;
+      totalBytes += bytes;
+      documents.push(result.html);
+    } catch {
+      // 某个章节不可用时保留其他章节，避免动态网页整体变成抓取失败。
+    }
+  }
+  if (!documents.length) return null;
+
+  const documentTitle = dom.window.document.querySelector('meta[property="og:title"], meta[name="twitter:title"]')?.getAttribute('content')
+    || dom.window.document.querySelector('title')?.textContent
+    || new URL(baseUrl).hostname;
+  const safeTitle = String(documentTitle).replace(/[<&>]/g, '');
+  return `<html><head><title>${safeTitle}</title></head><body><article>${documents.join('</article><article>')}</article></body></html>`;
 }
 
 /**
@@ -182,7 +272,29 @@ function extractMarkdown(html, url) {
 async function fetchAndExtract(inputUrl, fetchImpl = globalThis.fetch) {
   const { url } = normalizeUrl(inputUrl);
   const result = await fetchHtml(url, fetchImpl);
-  return { ...extractMarkdown(result.html, result.finalUrl), finalUrl: result.finalUrl };
+  let extracted;
+  let extractionError;
+  try {
+    extracted = extractMarkdown(result.html, result.finalUrl);
+  } catch (error) {
+    extractionError = error;
+  }
+
+  // 只有首屏正文很短或提取失败时才探测动态内容，避免普通网页增加额外请求。
+  if (!extracted || extracted.markdown.length < DYNAMIC_CONTENT_MIN_MARKDOWN_LENGTH) {
+    const dynamicHtml = await discoverDynamicHtml(result.html, result.finalUrl, fetchImpl);
+    if (dynamicHtml) {
+      try {
+        const dynamicExtracted = extractMarkdown(dynamicHtml, result.finalUrl);
+        if (!extracted || dynamicExtracted.markdown.length > extracted.markdown.length) extracted = dynamicExtracted;
+      } catch {
+        // 动态文档拼接失败时保留首屏结果；普通网页不应因回退探测而变成失败。
+      }
+    }
+  }
+
+  if (!extracted) throw extractionError || new FetchError('未能提取网页正文', { code: 'EXTRACTION_FAILED' });
+  return { ...extracted, finalUrl: result.finalUrl };
 }
 
 module.exports = {
@@ -190,6 +302,8 @@ module.exports = {
   normalizeUrl,
   assertPublicUrl,
   fetchHtml,
+  fetchTextResource,
+  discoverDynamicHtml,
   extractMarkdown,
   fetchAndExtract,
   MAX_RESPONSE_BYTES,

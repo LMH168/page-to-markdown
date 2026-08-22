@@ -13,6 +13,7 @@ const { FetchError, fetchAndExtract, normalizeUrl } = require('./fetcher');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const SESSION_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
+const MAX_RENDERED_MARKDOWN_CHARS = 120_000;
 
 /**
  * 统一返回 API 错误，确保前端可以按 code 稳定处理失败状态。
@@ -103,13 +104,12 @@ function getDefaultCategory(db, userId) {
 /**
  * 将数据库收藏行转换为 API 返回对象，并附加标签和阅读 HTML。
  */
-function serializeBookmark(db, row, includeRendered = false) {
+function serializeBookmark(db, row, includeRendered = false, includeMarkdown = includeRendered) {
   const tags = db.prepare('SELECT tag FROM bookmark_tags WHERE bookmark_id = ? ORDER BY tag COLLATE NOCASE').all(row.id).map((item) => item.tag);
   const result = {
     id: Number(row.id),
     url: row.url,
     title: row.title,
-    markdown: row.markdown,
     categoryId: Number(row.category_id),
     categoryName: row.category_name,
     tags,
@@ -119,12 +119,20 @@ function serializeBookmark(db, row, includeRendered = false) {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+  // 列表只需要摘要；完整 Markdown 仅在详情接口返回，避免长正文拖慢列表刷新。
+  if (includeMarkdown) result.markdown = row.markdown;
   if (includeRendered) {
-    result.renderedHtml = sanitizeHtml(marked.parse(row.markdown || ''), {
+    const markdown = row.markdown || '';
+    const previewMarkdown = markdown.length > MAX_RENDERED_MARKDOWN_CHARS
+      ? `${markdown.slice(0, MAX_RENDERED_MARKDOWN_CHARS)}\n\n> 正文较长，阅读预览仅显示前 ${MAX_RENDERED_MARKDOWN_CHARS} 个字符。完整内容仍保存在 Markdown 编辑区。`
+      : markdown;
+    result.renderedHtml = sanitizeHtml(marked.parse(previewMarkdown), {
       allowedTags: sanitizeHtml.defaults.allowedTags.concat(['img']),
       allowedAttributes: { a: ['href', 'title', 'target', 'rel'], img: ['src', 'alt', 'title', 'width', 'height'] },
       allowedSchemes: ['http', 'https', 'mailto'],
     });
+    result.renderedTruncated = markdown.length > MAX_RENDERED_MARKDOWN_CHARS;
+    if (result.renderedTruncated) result.renderedPreviewLimit = MAX_RENDERED_MARKDOWN_CHARS;
   }
   return result;
 }

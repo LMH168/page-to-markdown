@@ -1,7 +1,11 @@
 // 本文件负责浏览器端状态管理、API 调用和页面交互，不包含服务端信任逻辑。
 
-const state = { user: null, categories: [], bookmarks: [], selectedId: null, selected: null, searchTimer: null };
+const state = { user: null, categories: [], bookmarks: [], selectedId: null, selected: null, searchTimer: null, exporting: false, directoryHandle: null };
 const $ = (selector) => document.querySelector(selector);
+const EXPORT_DB_NAME = 'page-to-markdown-export';
+const EXPORT_STORE_NAME = 'directories';
+const EXPORT_DIRECTORY_KEY_PREFIX = 'user:';
+const MAX_EXPORT_FILENAME_LENGTH = 120;
 
 /**
  * 调用 JSON API，并将统一错误结构转换成可展示的异常。
@@ -30,12 +34,361 @@ function toast(message, type = 'info') {
   toast.timer = window.setTimeout(() => element.classList.remove('is-visible'), 3500);
 }
 
+/** 创建带有稳定错误码的导出异常，供目录权限和取消操作分支判断。 */
+function exportError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+/** 判断当前页面是否具备目录选择所需的安全上下文和浏览器能力。 */
+function supportsDirectoryExport() {
+  return Boolean(window.isSecureContext && typeof window.showDirectoryPicker === 'function');
+}
+
+/** 规范化详情页标签，导出时去空格、去重并保留用户可读写法。 */
+function normalizeExportTags(value) {
+  const source = Array.isArray(value) ? value : String(value || '').split(',');
+  const tags = [];
+  for (const item of source) {
+    const tag = String(item || '').trim();
+    if (tag && !tags.some((existing) => existing.toLowerCase() === tag.toLowerCase())) tags.push(tag);
+  }
+  return tags;
+}
+
+/** 读取详情表单当前值，允许导出未保存的编辑内容。 */
+function readExportDraft() {
+  const category = $('#detailCategory');
+  return {
+    title: $('#detailTitle').value.trim(),
+    url: state.selected?.url || '',
+    categoryId: category.value,
+    categoryName: category.selectedOptions[0]?.textContent?.trim() || state.selected?.categoryName || '',
+    tags: normalizeExportTags($('#detailTags').value),
+    markdown: $('#detailMarkdown').value,
+    fetchedAt: state.selected?.fetchedAt || '',
+  };
+}
+
+/** 判断详情页是否存在尚未保存的标题、分类、标签或 Markdown 修改。 */
+function hasUnsavedExportChanges(draft) {
+  if (!state.selected) return false;
+  const savedTags = normalizeExportTags(state.selected.tags).map((tag) => tag.toLowerCase());
+  const draftTags = draft.tags.map((tag) => tag.toLowerCase());
+  return draft.title !== (state.selected.title || '')
+    || draft.categoryId !== String(state.selected.categoryId)
+    || JSON.stringify(draftTags) !== JSON.stringify(savedTags)
+    || draft.markdown !== (state.selected.markdown || '');
+}
+
+/** 对 Frontmatter 字符串统一加 JSON 引号，避免特殊字符破坏 YAML 结构。 */
+function quoteFrontmatter(value) {
+  return JSON.stringify(String(value ?? ''));
+}
+
+/** 将当前收藏组装为可迁移的 Markdown 文件内容。 */
+function buildExportMarkdown(draft) {
+  const tags = draft.tags.length ? draft.tags.map((tag) => `  - ${quoteFrontmatter(tag)}`).join('\n') : '  []';
+  const frontmatter = [
+    '---',
+    `title: ${quoteFrontmatter(draft.title)}`,
+    `url: ${quoteFrontmatter(draft.url)}`,
+    `category: ${quoteFrontmatter(draft.categoryName)}`,
+    'tags:',
+    tags,
+    `fetched_at: ${quoteFrontmatter(draft.fetchedAt)}`,
+    '---',
+  ].join('\n');
+  const markdown = String(draft.markdown || '');
+  return `${frontmatter}\n\n${markdown}${markdown.endsWith('\n') ? '' : '\n'}`;
+}
+
+/** 生成跨平台安全文件名，避免标题中的非法字符和保留名称造成写入失败。 */
+function buildExportFilename(title, url) {
+  let fallback = 'bookmark';
+  try { fallback = new URL(url).hostname || fallback; } catch { /* 使用通用文件名 */ }
+  let base = String(title || fallback).trim().replace(/\.md$/i, '')
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .slice(0, MAX_EXPORT_FILENAME_LENGTH)
+    .replace(/[. ]+$/g, '')
+    .trim() || fallback;
+  if (/^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(base)) base = `_${base}`;
+  return `${base}.md`;
+}
+
+/** 打开 IndexedDB 并创建目录句柄存储。 */
+function openExportDatabase() {
+  if (!window.indexedDB) return Promise.reject(exportError('EXPORT_STORAGE_UNAVAILABLE', '浏览器不支持保存导出目录'));
+  return new Promise((resolve, reject) => {
+    const request = window.indexedDB.open(EXPORT_DB_NAME, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore(EXPORT_STORE_NAME);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || exportError('EXPORT_STORAGE_UNAVAILABLE', '无法保存导出目录'));
+  });
+}
+
+/** 读取当前用户保存的目录句柄；读取失败时退回本次会话内存状态。 */
+async function loadStoredDirectoryHandle() {
+  if (!state.user) return null;
+  try {
+    const database = await openExportDatabase();
+    const value = await new Promise((resolve, reject) => {
+      const request = database.transaction(EXPORT_STORE_NAME, 'readonly').objectStore(EXPORT_STORE_NAME).get(`${EXPORT_DIRECTORY_KEY_PREFIX}${state.user.id}`);
+      request.onsuccess = () => resolve(request.result || null);
+      request.onerror = () => reject(request.error);
+    });
+    database.close();
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+/** 保存当前用户的目录句柄；浏览器不支持持久化时仍保留内存句柄完成本次导出。 */
+async function storeDirectoryHandle(handle) {
+  if (!state.user) return;
+  try {
+    const database = await openExportDatabase();
+    await new Promise((resolve, reject) => {
+      const transaction = database.transaction(EXPORT_STORE_NAME, 'readwrite');
+      transaction.objectStore(EXPORT_STORE_NAME).put(handle, `${EXPORT_DIRECTORY_KEY_PREFIX}${state.user.id}`);
+      transaction.oncomplete = resolve;
+      transaction.onerror = () => reject(transaction.error);
+    });
+    database.close();
+  } catch {
+    // 目录句柄仍保存在 state 中，本次会话继续可用。
+  }
+}
+
+/** 通过用户手势选择目录并记录为当前用户的默认目录。 */
+async function chooseExportDirectory() {
+  if (!supportsDirectoryExport()) throw exportError('EXPORT_UNSUPPORTED', '当前浏览器或页面环境不支持选择本地目录');
+  try {
+    const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+    state.directoryHandle = handle;
+    await storeDirectoryHandle(handle);
+    return handle;
+  } catch (error) {
+    if (error.name === 'AbortError') throw exportError('EXPORT_CANCELLED', '已取消选择导出目录');
+    throw exportError('EXPORT_DIRECTORY_FAILED', '无法选择导出目录');
+  }
+}
+
+/** 检查并请求目录写入权限；权限失效交由上层弹窗处理。 */
+async function ensureExportDirectory(forceChoose = false) {
+  if (!supportsDirectoryExport()) throw exportError('EXPORT_UNSUPPORTED', '当前浏览器或页面环境不支持直接写入目录');
+  if (forceChoose) return chooseExportDirectory();
+  if (!state.directoryHandle) state.directoryHandle = await loadStoredDirectoryHandle();
+  if (!state.directoryHandle) return chooseExportDirectory();
+  if (typeof state.directoryHandle.queryPermission !== 'function') return state.directoryHandle;
+  let permission = await state.directoryHandle.queryPermission({ mode: 'readwrite' });
+  if (permission === 'prompt' && typeof state.directoryHandle.requestPermission === 'function') {
+    permission = await state.directoryHandle.requestPermission({ mode: 'readwrite' });
+  }
+  if (permission !== 'granted') throw exportError('EXPORT_PERMISSION', '导出目录没有写入权限');
+  return state.directoryHandle;
+}
+
+/** 将交互式 dialog 转换为 Promise，按 data-dialog-value 返回用户选择。 */
+function chooseDialog(dialogId) {
+  const dialog = $(`#${dialogId}`);
+  if (!dialog || typeof dialog.showModal !== 'function') {
+    const prompts = {
+      unsavedExportDialog: '存在未保存修改：输入 1 保存并导出，2 仅导出当前内容，3 取消',
+      fileConflictDialog: '文件已存在：输入 1 覆盖，2 自动重命名，3 取消',
+      directoryPermissionDialog: '目录不可写：输入 1 重新选择目录，2 普通下载，3 取消',
+    };
+    const values = {
+      unsavedExportDialog: { 1: 'save', 2: 'current', 3: 'cancel' },
+      fileConflictDialog: { 1: 'overwrite', 2: 'rename', 3: 'cancel' },
+      directoryPermissionDialog: { 1: 'choose', 2: 'download', 3: 'cancel' },
+    };
+    const answer = window.prompt(prompts[dialogId], '1');
+    return Promise.resolve(values[dialogId]?.[answer] || 'cancel');
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const cleanup = () => {
+      dialog.removeEventListener('click', onClick);
+      dialog.removeEventListener('close', onClose);
+    };
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (dialog.open) dialog.close(value);
+      resolve(value || 'cancel');
+    };
+    const onClick = (event) => {
+      const button = event.target.closest('[data-dialog-value]');
+      if (button) finish(button.dataset.dialogValue);
+    };
+    const onClose = () => finish(dialog.returnValue || 'cancel');
+    dialog.addEventListener('click', onClick);
+    dialog.addEventListener('close', onClose);
+    dialog.showModal();
+  });
+}
+
+/** 检查目录中是否已经存在指定文件。 */
+async function exportFileExists(directory, filename) {
+  try {
+    await directory.getFileHandle(filename, { create: false });
+    return true;
+  } catch (error) {
+    if (error.name === 'NotFoundError') return false;
+    throw error;
+  }
+}
+
+/** 为同名文件生成下一个可用的自动重命名文件名。 */
+async function findExportFilename(directory, filename) {
+  const extension = '.md';
+  const base = filename.slice(0, -extension.length);
+  for (let index = 1; index <= 1000; index += 1) {
+    const candidate = `${base} (${index})${extension}`;
+    if (!(await exportFileExists(directory, candidate))) return candidate;
+  }
+  throw exportError('EXPORT_CONFLICT', '无法生成可用的重命名文件');
+}
+
+/** 使用 File System Access API 将 Markdown 写入目标目录。 */
+async function writeMarkdownFile(directory, filename, content) {
+  const fileHandle = await directory.getFileHandle(filename, { create: true });
+  const writable = await fileHandle.createWritable();
+  try {
+    await writable.write(content);
+    await writable.close();
+  } catch (error) {
+    await writable.abort().catch(() => {});
+    throw error;
+  }
+}
+
+/** 在不支持目录写入时触发普通 Markdown 文件下载。 */
+function downloadMarkdownFile(filename, content) {
+  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** 处理目录权限失败时的重新选择、普通下载和取消分支。 */
+async function recoverExportDirectory(filename, content, error) {
+  if (error.code === 'EXPORT_CANCELLED') return false;
+  if (error.code === 'EXPORT_UNSUPPORTED') {
+    downloadMarkdownFile(filename, content);
+    toast('当前浏览器不支持目录写入，已下载 Markdown 文件', 'warning');
+    return false;
+  }
+  const action = await chooseDialog('directoryPermissionDialog');
+  if (action === 'download') {
+    downloadMarkdownFile(filename, content);
+    toast('已下载 Markdown 文件', 'success');
+    return false;
+  }
+  if (action !== 'choose') return false;
+  return chooseExportDirectory();
+}
+
+/** 在指定目录完成一次冲突检查和文件写入，失败由上层决定是否恢复目录。 */
+async function writeExportToDirectory(directory, originalFilename, content) {
+  let filename = originalFilename;
+  if (await exportFileExists(directory, filename)) {
+    $('#fileConflictMessage').textContent = `“${filename}”已经存在，请选择覆盖或重命名。`;
+    const action = await chooseDialog('fileConflictDialog');
+    if (action === 'cancel') return null;
+    if (action === 'rename') filename = await findExportFilename(directory, filename);
+  }
+  await writeMarkdownFile(directory, filename, content);
+  return filename;
+}
+
+/** 导出当前收藏，串联未保存修改、目录权限、冲突处理和写入反馈。 */
+async function exportMarkdown() {
+  if (!state.selected || state.exporting) return;
+  state.exporting = true;
+  const exportButton = $('#exportButton');
+  const directoryButton = $('#exportDirectoryButton');
+  exportButton.disabled = true;
+  directoryButton.disabled = true;
+  try {
+    let draft = readExportDraft();
+    if (hasUnsavedExportChanges(draft)) {
+      const action = await chooseDialog('unsavedExportDialog');
+      if (action === 'cancel') return;
+      if (action === 'save') {
+        const saved = await saveBookmark({ announce: false });
+        if (!saved) return;
+        draft = readExportDraft();
+      }
+    }
+
+    const content = buildExportMarkdown(draft);
+    const originalFilename = buildExportFilename(draft.title, draft.url);
+    if (!supportsDirectoryExport()) {
+      downloadMarkdownFile(originalFilename, content);
+      toast('当前浏览器不支持目录写入，已下载 Markdown 文件', 'warning');
+      return;
+    }
+
+    let directory;
+    try {
+      directory = await ensureExportDirectory();
+    } catch (error) {
+      directory = await recoverExportDirectory(originalFilename, content, error);
+      if (!directory) return;
+    }
+
+    let filename;
+    try {
+      filename = await writeExportToDirectory(directory, originalFilename, content);
+    } catch (error) {
+      // 句柄可能在检查通过后失效，清掉旧句柄并只允许恢复重试一次。
+      state.directoryHandle = null;
+      directory = await recoverExportDirectory(originalFilename, content, error);
+      if (!directory) return;
+      filename = await writeExportToDirectory(directory, originalFilename, content);
+    }
+    if (filename) toast(`已导出：${filename}`, 'success');
+  } catch (error) {
+    if (error.code !== 'EXPORT_CANCELLED') toast(error.message || '导出失败', 'error');
+  } finally {
+    state.exporting = false;
+    exportButton.disabled = false;
+    directoryButton.disabled = false;
+  }
+}
+
+/** 让用户主动选择或更换默认导出目录。 */
+async function selectExportDirectory() {
+  try {
+    await chooseExportDirectory();
+    toast('默认导出目录已设置', 'success');
+  } catch (error) {
+    if (error.code !== 'EXPORT_CANCELLED') toast(error.message, 'warning');
+  }
+}
+
 /** 切换登录视图和收藏工作区。 */
 function setLoggedIn(loggedIn) {
   $('#authView').hidden = loggedIn;
   $('#appView').hidden = !loggedIn;
   $('#userActions').hidden = !loggedIn;
-  if (!loggedIn) $('#currentUser').textContent = '';
+  if (!loggedIn) {
+    $('#currentUser').textContent = '';
+    state.directoryHandle = null;
+    state.selected = null;
+    state.selectedId = null;
+  }
 }
 
 /** 切换登录和注册表单。 */
@@ -148,7 +501,11 @@ async function selectBookmark(id) {
     $('#detailMarkdown').value = state.selected.markdown;
     $('#detailReading').innerHTML = state.selected.renderedHtml;
     $('#detailUpdated').textContent = `更新于 ${new Date(state.selected.updatedAt).toLocaleString()}`;
-    $('#detailStatus').textContent = state.selected.fetchStatus === 'failed' ? `抓取失败：${state.selected.fetchError}` : '正文已保存';
+    $('#detailStatus').textContent = state.selected.fetchStatus === 'failed'
+      ? `抓取失败：${state.selected.fetchError}`
+      : state.selected.renderedTruncated
+        ? `正文已保存；阅读预览仅显示前 ${state.selected.renderedPreviewLimit.toLocaleString()} 个字符`
+        : '正文已保存';
     $('#detailStatus').dataset.type = state.selected.fetchStatus;
     renderBookmarkList();
   } catch (error) {
@@ -165,13 +522,14 @@ function updateLocalPreview() {
 /** 创建收藏，抓取失败时服务端仍会返回可编辑的收藏记录。 */
 async function createBookmark(event) {
   event.preventDefault();
-  const form = new FormData(event.currentTarget);
+  const formElement = event.currentTarget;
+  const form = new FormData(formElement);
   const tags = String(form.get('tags') || '').split(',').map((tag) => tag.trim()).filter(Boolean);
-  const button = event.currentTarget.querySelector('button[type="submit"]');
+  const button = formElement.querySelector('button[type="submit"]');
   button.disabled = true;
   try {
     const payload = await api('/api/bookmarks', { method: 'POST', body: JSON.stringify({ url: form.get('url'), categoryId: Number(form.get('categoryId')), tags }) });
-    event.currentTarget.reset();
+    formElement.reset();
     toast(payload.bookmark.fetchStatus === 'failed' ? '已保存网址，但正文提取失败' : '收藏成功', payload.bookmark.fetchStatus === 'failed' ? 'warning' : 'success');
     await loadBookmarks();
     await selectBookmark(payload.bookmark.id);
@@ -184,7 +542,7 @@ async function createBookmark(event) {
 }
 
 /** 保存标题、Markdown、分类和标签编辑。 */
-async function saveBookmark() {
+async function saveBookmark(options = {}) {
   if (!state.selectedId) return;
   try {
     const payload = await api(`/api/bookmarks/${state.selectedId}`, {
@@ -194,10 +552,14 @@ async function saveBookmark() {
     state.selected = payload.bookmark;
     $('#detailReading').innerHTML = state.selected.renderedHtml;
     $('#detailUpdated').textContent = `更新于 ${new Date(state.selected.updatedAt).toLocaleString()}`;
-    toast('修改已保存', 'success');
-    await loadBookmarks();
+    if (options.announce !== false) toast('修改已保存', 'success');
+    await loadBookmarks().catch((error) => {
+      if (options.announce !== false) toast(`保存成功，但列表刷新失败：${error.message}`, 'warning');
+    });
+    return state.selected;
   } catch (error) {
-    toast(error.message, 'error');
+    if (options.announce !== false) toast(error.message, 'error');
+    return null;
   }
 }
 
@@ -238,10 +600,11 @@ async function deleteBookmark() {
 /** 新增分类。 */
 async function createCategory(event) {
   event.preventDefault();
-  const name = new FormData(event.currentTarget).get('name');
+  const formElement = event.currentTarget;
+  const name = new FormData(formElement).get('name');
   try {
     await api('/api/categories', { method: 'POST', body: JSON.stringify({ name }) });
-    event.currentTarget.reset();
+    formElement.reset();
     await loadCategories();
     toast('分类已创建', 'success');
   } catch (error) {
@@ -332,10 +695,11 @@ function bindEvents() {
   $('#categoryForm').addEventListener('submit', createCategory);
   $('#passwordForm').addEventListener('submit', async (event) => {
     event.preventDefault();
-    const form = new FormData(event.currentTarget);
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
     try {
       await api('/api/auth/password', { method: 'PATCH', body: JSON.stringify({ currentPassword: form.get('currentPassword'), newPassword: form.get('newPassword') }) });
-      event.currentTarget.reset();
+      formElement.reset();
       toast('密码已更新', 'success');
     } catch (error) {
       toast(error.message, 'error');
@@ -353,12 +717,21 @@ function bindEvents() {
     state.searchTimer = window.setTimeout(() => loadBookmarks().catch((error) => toast(error.message, 'error')), 250);
   });
   $('#saveButton').addEventListener('click', saveBookmark);
+  $('#exportButton').addEventListener('click', exportMarkdown);
+  $('#exportDirectoryButton').addEventListener('click', selectExportDirectory);
   $('#refetchButton').addEventListener('click', refetchBookmark);
   $('#deleteButton').addEventListener('click', deleteBookmark);
   $('#detailMarkdown').addEventListener('input', updateLocalPreview);
 }
 
-document.addEventListener('DOMContentLoaded', () => {
-  bindEvents();
-  bootstrap();
-});
+if (typeof document !== 'undefined') {
+  document.addEventListener('DOMContentLoaded', () => {
+    bindEvents();
+    bootstrap();
+  });
+}
+
+// 纯函数通过 CommonJS 暴露给 Node 测试，浏览器直接运行时不会产生额外行为。
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { normalizeExportTags, buildExportMarkdown, buildExportFilename };
+}
