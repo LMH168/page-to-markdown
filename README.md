@@ -78,6 +78,9 @@ visudo -cf /etc/sudoers.d/page-to-markdown-actions
 - `/opt/page-to-markdown/.env`：邀请码、Session Secret 等配置，只保存在服务器。
 - `/opt/page-to-markdown/data`：SQLite 数据和会话数据库目录，目录组为 `page-to-markdown` 且权限允许 `actions` 用户访问。
 - Docker、Docker Compose 和可用的 `curl`。
+- ECS 出站 TCP 443：至少能够访问 `github.com`、`api.github.com`、`*.actions.githubusercontent.com` 和 `ghcr.io`；入站不需要开放 22 端口。可用 `curl -I https://api.github.com` 验证。
+
+CentOS 7 已停止维护，系统 `libstdc++` 可能无法运行最新版 Runner。生产环境建议使用仍受支持的 Rocky Linux 或 AlmaLinux；如果暂时不能升级，必须先验证所选 Runner 版本与系统 ABI 兼容，并安排后续升级，不能直接替换系统运行库。
 
 GHCR 镜像公开时不需要额外 Secret；如果改为私有镜像，再配置 `GHCR_READ_TOKEN` 和 `GHCR_USERNAME`。迁移到 self-hosted Runner 后，可以删除旧 SSH 部署使用的 `DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_PORT`、`DEPLOY_SSH_KEY` 和 `DEPLOY_KNOWN_HOSTS` Secrets。
 
