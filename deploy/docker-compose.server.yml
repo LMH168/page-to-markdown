@@ -1,0 +1,30 @@
+# 本文件是 ECS 上的固定 Compose 配置，工作流只替换 APP_IMAGE，不覆盖服务器密钥和数据。
+
+services:
+  app:
+    image: ${APP_IMAGE:?APP_IMAGE 未设置}
+    container_name: page-to-markdown
+    restart: unless-stopped
+    env_file:
+      - /opt/page-to-markdown/.env
+    environment:
+      # 服务器 .env 服务于原生部署时使用主机路径；容器部署必须使用容器内挂载路径。
+      DB_PATH: /app/data/app.sqlite
+      SESSION_DB_PATH: /app/data/sessions.sqlite
+      PORT: 3000
+    ports:
+      - "3000:3000"
+    volumes:
+      - /opt/page-to-markdown/data:/app/data
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          fetch('http://127.0.0.1:3000/api/health').then((response) => {
+          if (!response.ok) process.exit(1); }).catch(() => process.exit(1))
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

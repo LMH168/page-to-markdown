@@ -1,0 +1,13 @@
+# 本文件定义网址收藏夹的单容器部署方式，数据库通过宿主机目录持久化。
+
+services:
+  app:
+    build: .
+    image: page-to-markdown:local
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./data:/app/data

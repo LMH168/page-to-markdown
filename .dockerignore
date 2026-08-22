@@ -1,0 +1,10 @@
+# 本文件排除本地依赖、数据库和测试文件，避免把开发环境内容复制进镜像。
+
+node_modules
+data
+.env
+.git
+.github
+test
+npm-debug.log*
+.DS_Store
