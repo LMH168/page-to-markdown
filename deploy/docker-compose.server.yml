@@ -12,6 +12,8 @@ services:
       DB_PATH: /app/data/app.sqlite
       SESSION_DB_PATH: /app/data/sessions.sqlite
       PORT: 3000
+      # ECS 未配置 IPv6 路由时，Node 优先 IPv4 才能正常抓取公网网页。
+      NODE_OPTIONS: --dns-result-order=ipv4first
     ports:
       - "3000:3000"
     volumes:

@@ -1,10 +1,13 @@
 // 本文件负责安全校验网址、抓取 HTML，并将正文转换为 Markdown。
 
-const dns = require('node:dns').promises;
+const dns = require('node:dns');
 const net = require('node:net');
 const { JSDOM } = require('jsdom');
 const { Readability } = require('@mozilla/readability');
 const TurndownService = require('turndown');
+
+// ECS 可能返回不可达的 IPv6 地址；优先 IPv4 可避免无 IPv6 路由时请求直接失败。
+dns.setDefaultResultOrder('ipv4first');
 
 const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -89,7 +92,7 @@ async function assertPublicUrl(url) {
   }
   let addresses;
   try {
-    addresses = net.isIP(lowerHost) ? [lowerHost] : (await dns.lookup(lowerHost, { all: true, verbatim: true })).map((item) => item.address);
+    addresses = net.isIP(lowerHost) ? [lowerHost] : (await dns.promises.lookup(lowerHost, { all: true, verbatim: true })).map((item) => item.address);
   } catch {
     throw new FetchError('无法解析目标主机', { code: 'DNS_FAILED' });
   }

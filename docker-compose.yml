@@ -7,6 +7,9 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      # 本地和服务器保持一致，避免 DNS 返回不可达 IPv6 时抓取失败。
+      NODE_OPTIONS: --dns-result-order=ipv4first
     ports:
       - "3000:3000"
     volumes:
