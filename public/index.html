@@ -119,6 +119,18 @@
               </label>
               <label>分类<select id="categoryFilter"><option value="">全部分类</option></select></label>
               <label>标签<select id="tagFilter"><option value="">全部标签</option></select></label>
+              <label>状态<select id="statusFilter">
+                <option value="">全部状态</option>
+                <option value="unread">未读</option>
+                <option value="reading">阅读中</option>
+                <option value="read">已读</option>
+                <option value="archived">已归档</option>
+              </select></label>
+              <label>重点<select id="bookmarkFocusFilter">
+                <option value="">全部收藏</option>
+                <option value="starred">仅星标</option>
+                <option value="pinned">仅置顶</option>
+              </select></label>
             </div>
 
             <div class="sidebar-heading">
@@ -200,6 +212,12 @@
 
               <div id="detailStatus" class="status-line"></div>
               <div class="detail-meta">
+                <label>阅读状态<select id="detailReadingStatus">
+                  <option value="unread">未读</option>
+                  <option value="reading">阅读中</option>
+                  <option value="read">已读</option>
+                  <option value="archived">已归档</option>
+                </select></label>
                 <label>分类<select id="detailCategory"></select></label>
                 <label class="tags-field">标签
                   <div class="tag-editor" data-tag-editor="detail">
@@ -208,6 +226,16 @@
                   </div>
                   <div id="detailTagSuggestions" class="tag-suggestions" aria-label="标签建议"></div>
                 </label>
+                <div class="detail-flags" aria-label="收藏重点标记">
+                  <button id="detailStarButton" class="flag-button" type="button" aria-pressed="false" title="标记星标">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.78 5.63 6.22.9-4.5 4.39 1.06 6.2L12 17.2l-5.56 2.92 1.06-6.2L3 9.53l6.22-.9L12 3Z"/></svg>
+                    <span>星标</span>
+                  </button>
+                  <button id="detailPinButton" class="flag-button" type="button" aria-pressed="false" title="标记置顶">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 4 6 6-2 2-2-2-3 3 3 3-2 2-3-3-5 5-1-1 5-5-3-3 2-2 3 3 3-3-2-2 2-2Z"/></svg>
+                    <span>置顶</span>
+                  </button>
+                </div>
               </div>
 
               <div class="pane-tabs" role="tablist" aria-label="正文视图">

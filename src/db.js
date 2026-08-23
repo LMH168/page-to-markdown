@@ -6,6 +6,7 @@ const Database = require('better-sqlite3');
 
 const DEFAULT_CATEGORY_NAME = '未分类';
 const DEFAULT_CATEGORY_KEY = 'uncategorized';
+const BOOKMARK_STATUSES = ['unread', 'reading', 'read', 'archived'];
 
 // 预置分类只保存稳定 key，名称允许用户修改，规则分类不会依赖展示文案。
 const PRESET_CATEGORIES = [
@@ -70,6 +71,9 @@ function createDatabase(filename) {
       fetch_status TEXT NOT NULL DEFAULT 'pending',
       fetch_error TEXT NOT NULL DEFAULT '',
       fetched_at TEXT,
+      status TEXT NOT NULL DEFAULT 'unread',
+      is_starred INTEGER NOT NULL DEFAULT 0,
+      is_pinned INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       UNIQUE(user_id, normalized_url)
@@ -99,8 +103,17 @@ function migrateSchema(db) {
   if (!categoryColumns.includes('preset_key')) db.exec('ALTER TABLE categories ADD COLUMN preset_key TEXT');
   const userColumns = db.prepare('PRAGMA table_info(users)').all().map((column) => column.name);
   if (!userColumns.includes('preset_categories_initialized')) db.exec('ALTER TABLE users ADD COLUMN preset_categories_initialized INTEGER NOT NULL DEFAULT 0');
+  const bookmarkColumns = db.prepare('PRAGMA table_info(bookmarks)').all().map((column) => column.name);
+  if (!bookmarkColumns.includes('status')) db.exec("ALTER TABLE bookmarks ADD COLUMN status TEXT NOT NULL DEFAULT 'unread'");
+  if (!bookmarkColumns.includes('is_starred')) db.exec('ALTER TABLE bookmarks ADD COLUMN is_starred INTEGER NOT NULL DEFAULT 0');
+  if (!bookmarkColumns.includes('is_pinned')) db.exec('ALTER TABLE bookmarks ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0');
   db.prepare('UPDATE categories SET preset_key = ? WHERE lower(name) = lower(?) AND (preset_key IS NULL OR preset_key = \'\')').run(DEFAULT_CATEGORY_KEY, DEFAULT_CATEGORY_NAME);
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_categories_user_preset_key ON categories(user_id, preset_key) WHERE preset_key IS NOT NULL');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_bookmarks_user_status ON bookmarks(user_id, status)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_bookmarks_user_pinned ON bookmarks(user_id, is_pinned)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_bookmarks_user_starred ON bookmarks(user_id, is_starred)');
+  db.prepare("UPDATE bookmarks SET status = 'unread' WHERE status IS NULL OR status NOT IN ('unread', 'reading', 'read', 'archived')").run();
+  db.prepare('UPDATE bookmarks SET is_starred = CASE WHEN is_starred = 1 THEN 1 ELSE 0 END, is_pinned = CASE WHEN is_pinned = 1 THEN 1 ELSE 0 END').run();
 }
 
 /**
@@ -139,6 +152,7 @@ module.exports = {
   DEFAULT_CATEGORY_NAME,
   DEFAULT_CATEGORY_KEY,
   PRESET_CATEGORIES,
+  BOOKMARK_STATUSES,
   ensurePresetCategories,
   ensurePresetCategoriesForAllUsers,
 };

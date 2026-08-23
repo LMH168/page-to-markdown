@@ -652,12 +652,31 @@ async function loadBookmarks() {
   const q = $('#searchInput').value.trim();
   const category = $('#categoryFilter').value;
   const tag = $('#tagFilter').value;
+  const status = $('#statusFilter').value;
+  const focus = $('#bookmarkFocusFilter').value;
   if (q) params.set('q', q);
   if (category) params.set('category', category);
   if (tag) params.set('tag', tag);
+  if (status) params.set('status', status);
+  if (focus === 'starred') params.set('starred', 'true');
+  if (focus === 'pinned') params.set('pinned', 'true');
   const payload = await api(`/api/bookmarks?${params.toString()}`);
   state.bookmarks = payload.bookmarks;
   renderBookmarkList();
+}
+
+const BOOKMARK_STATUS_LABELS = { unread: '未读', reading: '阅读中', read: '已读', archived: '已归档' };
+
+/** 将列表中的状态变更提交给服务端，并在失败时恢复列表数据。 */
+async function updateBookmarkFlags(bookmark, changes) {
+  try {
+    await api(`/api/bookmarks/${bookmark.id}`, { method: 'PATCH', body: JSON.stringify(changes) });
+    await loadBookmarks();
+    if (state.selectedId === bookmark.id) await selectBookmark(bookmark.id);
+  } catch (error) {
+    toast(error.message, 'error');
+    await loadBookmarks().catch(() => {});
+  }
 }
 
 /** 使用 textContent 构造收藏列表，避免把网页标题当作 HTML 执行。 */
@@ -673,6 +692,8 @@ function renderBookmarkList() {
     return;
   }
   for (const bookmark of state.bookmarks) {
+    const row = document.createElement('div');
+    row.className = 'bookmark-item-row';
     const button = document.createElement('button');
     button.type = 'button';
     button.className = `bookmark-item${state.selectedId === bookmark.id ? ' is-selected' : ''}`;
@@ -685,16 +706,69 @@ function renderBookmarkList() {
     const category = document.createElement('span');
     category.className = 'bookmark-category';
     category.textContent = bookmark.categoryName;
-    const status = document.createElement('span');
-    status.className = `bookmark-status${bookmark.fetchStatus === 'failed' ? ' is-failed' : ''}`;
-    status.textContent = bookmark.fetchStatus === 'failed' ? '提取失败' : '已保存';
-    meta.append(category, status);
+    const readingStatus = document.createElement('span');
+    readingStatus.className = `bookmark-reading-status is-${bookmark.status || 'unread'}`;
+    readingStatus.textContent = BOOKMARK_STATUS_LABELS[bookmark.status] || BOOKMARK_STATUS_LABELS.unread;
+    meta.append(category, readingStatus);
+    if (bookmark.fetchStatus === 'failed') {
+      const fetchStatus = document.createElement('span');
+      fetchStatus.className = 'bookmark-status is-failed';
+      fetchStatus.textContent = '提取失败';
+      meta.append(fetchStatus);
+    }
     const url = document.createElement('small');
     url.className = 'bookmark-url';
     try { url.textContent = new URL(bookmark.url).hostname; } catch { url.textContent = bookmark.url; }
     button.append(title, meta, url);
-    list.append(button);
+    const actions = document.createElement('div');
+    actions.className = 'bookmark-item-actions';
+    const statusSelect = document.createElement('select');
+    statusSelect.className = 'bookmark-status-select';
+    statusSelect.setAttribute('aria-label', `修改阅读状态：${bookmark.title || bookmark.url}`);
+    for (const [value, label] of Object.entries(BOOKMARK_STATUS_LABELS)) statusSelect.append(new Option(label, value));
+    statusSelect.value = bookmark.status || 'unread';
+    statusSelect.addEventListener('click', (event) => event.stopPropagation());
+    statusSelect.addEventListener('change', (event) => updateBookmarkFlags(bookmark, { status: event.target.value }));
+    const starButton = createFlagButton('star', bookmark.isStarred, `切换星标：${bookmark.title || bookmark.url}`, () => updateBookmarkFlags(bookmark, { isStarred: !bookmark.isStarred }));
+    const pinButton = createFlagButton('pin', bookmark.isPinned, `切换置顶：${bookmark.title || bookmark.url}`, () => updateBookmarkFlags(bookmark, { isPinned: !bookmark.isPinned }));
+    actions.append(statusSelect, starButton, pinButton);
+    row.append(button, actions);
+    list.append(row);
   }
+}
+
+/** 创建列表和详情共用的星标/置顶图标按钮。 */
+function createFlagButton(kind, active, label, onClick) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = `flag-icon-button flag-icon-${kind}${active ? ' is-active' : ''}`;
+  button.setAttribute('aria-label', label);
+  button.setAttribute('title', label);
+  button.setAttribute('aria-pressed', String(Boolean(active)));
+  button.innerHTML = kind === 'star'
+    ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.78 5.63 6.22.9-4.5 4.39 1.06 6.2L12 17.2l-5.56 2.92 1.06-6.2 4.5-4.39L12 3Z"/></svg>'
+    : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 4 6 6-2 2-2-2-3 3 3 3-2 2-3-3-5 5-1-1 5-5-3-3 2-2 3 3 3-3-2-2 2-2Z"/></svg>';
+  button.addEventListener('click', (event) => {
+    event.stopPropagation();
+    onClick();
+  });
+  return button;
+}
+
+/** 同步详情页星标和置顶按钮的视觉、提示和无障碍状态。 */
+function updateDetailFlagButtons(bookmark) {
+  const star = $('#detailStarButton');
+  const pin = $('#detailPinButton');
+  const isStarred = Boolean(bookmark?.isStarred);
+  const isPinned = Boolean(bookmark?.isPinned);
+  star.classList.toggle('is-active', isStarred);
+  pin.classList.toggle('is-active', isPinned);
+  star.setAttribute('aria-pressed', String(isStarred));
+  pin.setAttribute('aria-pressed', String(isPinned));
+  star.title = isStarred ? '取消星标' : '标记星标';
+  pin.title = isPinned ? '取消置顶' : '标记置顶';
+  star.setAttribute('aria-label', star.title);
+  pin.setAttribute('aria-label', pin.title);
 }
 
 /** 拉取并展示收藏详情，包括服务端已经过滤的阅读 HTML。 */
@@ -709,7 +783,9 @@ async function selectBookmark(id) {
     $('#detailTitle').value = state.selected.title;
     $('#detailUrl').textContent = state.selected.url;
     $('#detailUrl').href = state.selected.url;
+    $('#detailReadingStatus').value = state.selected.status || 'unread';
     $('#detailCategory').value = String(state.selected.categoryId);
+    updateDetailFlagButtons(state.selected);
     setDraftTags('detail', state.selected.tags);
     $('#detailMarkdown').value = state.selected.markdown;
     $('#detailReading').innerHTML = state.selected.renderedHtml;
@@ -764,9 +840,18 @@ async function saveBookmark(options = {}) {
   try {
     const payload = await api(`/api/bookmarks/${state.selectedId}`, {
       method: 'PATCH',
-      body: JSON.stringify({ title: $('#detailTitle').value, markdown: $('#detailMarkdown').value, categoryId: Number($('#detailCategory').value), tags: readDraftTags('detail') }),
+      body: JSON.stringify({
+        title: $('#detailTitle').value,
+        markdown: $('#detailMarkdown').value,
+        categoryId: Number($('#detailCategory').value),
+        tags: readDraftTags('detail'),
+        status: $('#detailReadingStatus').value,
+        isStarred: $('#detailStarButton').getAttribute('aria-pressed') === 'true',
+        isPinned: $('#detailPinButton').getAttribute('aria-pressed') === 'true',
+      }),
     });
     state.selected = payload.bookmark;
+    updateDetailFlagButtons(state.selected);
     $('#detailReading').innerHTML = state.selected.renderedHtml;
     $('#detailUpdated').textContent = `更新于 ${new Date(state.selected.updatedAt).toLocaleString()}`;
     $('#detailStatus').textContent = state.selected.fetchStatus === 'failed'
@@ -972,6 +1057,8 @@ function bindEvents() {
   $('#themeToggle').addEventListener('click', () => applyTheme(state.theme === 'dark' ? 'light' : 'dark', true));
   $('#categoryFilter').addEventListener('change', () => loadBookmarks().catch((error) => toast(error.message, 'error')));
   $('#tagFilter').addEventListener('change', () => loadBookmarks().catch((error) => toast(error.message, 'error')));
+  $('#statusFilter').addEventListener('change', () => loadBookmarks().catch((error) => toast(error.message, 'error')));
+  $('#bookmarkFocusFilter').addEventListener('change', () => loadBookmarks().catch((error) => toast(error.message, 'error')));
   $('#searchInput').addEventListener('input', () => {
     window.clearTimeout(state.searchTimer);
     state.searchTimer = window.setTimeout(() => loadBookmarks().catch((error) => toast(error.message, 'error')), 250);
@@ -987,6 +1074,25 @@ function bindEvents() {
   $('#mobilePreviewTab').addEventListener('click', () => setDetailPane('preview'));
   $('#detailTitle').addEventListener('input', markDetailDirty);
   $('#detailCategory').addEventListener('change', markDetailDirty);
+  $('#detailReadingStatus').addEventListener('change', markDetailDirty);
+  $('#detailStarButton').addEventListener('click', () => {
+    const button = $('#detailStarButton');
+    const next = button.getAttribute('aria-pressed') !== 'true';
+    button.setAttribute('aria-pressed', String(next));
+    button.classList.toggle('is-active', next);
+    button.title = next ? '取消星标' : '标记星标';
+    button.setAttribute('aria-label', button.title);
+    markDetailDirty();
+  });
+  $('#detailPinButton').addEventListener('click', () => {
+    const button = $('#detailPinButton');
+    const next = button.getAttribute('aria-pressed') !== 'true';
+    button.setAttribute('aria-pressed', String(next));
+    button.classList.toggle('is-active', next);
+    button.title = next ? '取消置顶' : '标记置顶';
+    button.setAttribute('aria-label', button.title);
+    markDetailDirty();
+  });
   $('#newTagsInput').addEventListener('keydown', (event) => handleTagInput('new', event));
   $('#bookmarkForm input[name="url"]').addEventListener('input', () => renderTagSuggestions('new'));
   $('#detailTags').addEventListener('keydown', (event) => handleTagInput('detail', event));

@@ -14,6 +14,7 @@ const {
   DEFAULT_CATEGORY_KEY,
   ensurePresetCategories,
   ensurePresetCategoriesForAllUsers,
+  BOOKMARK_STATUSES,
 } = require('./db');
 const { classifyBookmark } = require('./categorizer');
 const { FetchError, fetchAndExtract, normalizeUrl } = require('./fetcher');
@@ -75,6 +76,19 @@ function validateCategoryName(input) {
   return name;
 }
 
+/** 校验收藏阅读状态，避免数据库写入未定义枚举值。 */
+function validateBookmarkStatus(input) {
+  const status = String(input || '').trim();
+  if (!BOOKMARK_STATUSES.includes(status)) throw new ValidationError('阅读状态不合法', 'INVALID_BOOKMARK_STATUS');
+  return status;
+}
+
+/** 校验星标和置顶字段必须是明确布尔值，避免字符串被隐式转换。 */
+function validateBookmarkBoolean(input, fieldName) {
+  if (typeof input !== 'boolean') throw new ValidationError(`${fieldName}必须是布尔值`, 'INVALID_BOOKMARK_FLAG');
+  return input;
+}
+
 class ValidationError extends Error {
   constructor(message, code = 'VALIDATION_ERROR') {
     super(message);
@@ -124,6 +138,9 @@ function serializeBookmark(db, row, includeRendered = false, includeMarkdown = i
     fetchStatus: row.fetch_status,
     fetchError: row.fetch_error,
     fetchedAt: row.fetched_at,
+    status: row.status || 'unread',
+    isStarred: Boolean(row.is_starred),
+    isPinned: Boolean(row.is_pinned),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -352,6 +369,11 @@ function createApp(options = {}) {
     const q = String(req.query.q || '').trim().toLowerCase();
     const categoryId = req.query.category ? Number(req.query.category) : null;
     const tag = String(req.query.tag || '').trim().toLowerCase();
+    const status = req.query.status ? validateBookmarkStatus(req.query.status) : null;
+    const starred = req.query.starred === undefined || req.query.starred === '' ? null : req.query.starred === 'true' ? 1 : req.query.starred === 'false' ? 0 : null;
+    const pinned = req.query.pinned === undefined || req.query.pinned === '' ? null : req.query.pinned === 'true' ? 1 : req.query.pinned === 'false' ? 0 : null;
+    if (req.query.starred !== undefined && starred === null) return sendError(res, 422, 'INVALID_BOOKMARK_FLAG', '星标筛选参数不合法');
+    if (req.query.pinned !== undefined && pinned === null) return sendError(res, 422, 'INVALID_BOOKMARK_FLAG', '置顶筛选参数不合法');
     const search = `%${q}%`;
     const rows = db.prepare(`
       SELECT DISTINCT b.*, c.name AS category_name, c.preset_key AS category_preset_key
@@ -365,9 +387,12 @@ function createApp(options = {}) {
         AND (? = '' OR EXISTS (
           SELECT 1 FROM bookmark_tags filter_tags WHERE filter_tags.bookmark_id = b.id AND lower(filter_tags.tag) = ?
         ))
-      ORDER BY b.updated_at DESC
+        AND (? IS NULL OR b.status = ?)
+        AND (? IS NULL OR b.is_starred = ?)
+        AND (? IS NULL OR b.is_pinned = ?)
+      ORDER BY b.is_pinned DESC, b.updated_at DESC
       LIMIT 100
-    `).all(req.session.userId, q, search, search, search, search, categoryId, categoryId, tag, tag);
+    `).all(req.session.userId, q, search, search, search, search, categoryId, categoryId, tag, tag, status, status, starred, starred, pinned, pinned);
     return res.json({ bookmarks: rows.map((row) => serializeBookmark(db, row)) });
   });
 
@@ -408,8 +433,8 @@ function createApp(options = {}) {
       const now = new Date().toISOString();
       const create = db.transaction(() => {
         const result = db.prepare(`
-          INSERT INTO bookmarks (user_id, category_id, url, normalized_url, title, markdown, fetch_status, fetch_error, fetched_at, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO bookmarks (user_id, category_id, url, normalized_url, title, markdown, fetch_status, fetch_error, fetched_at, status, is_starred, is_pinned, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread', 0, 0, ?, ?)
         `).run(req.session.userId, category.id, url, normalizedUrl, title, markdown, fetchStatus, fetchError, fetchedAt, now, now);
         const bookmarkId = Number(result.lastInsertRowid);
         insertTags(db, bookmarkId, tags);
@@ -446,10 +471,13 @@ function createApp(options = {}) {
       const markdown = req.body?.markdown === undefined ? current.markdown : String(req.body.markdown);
       const category = req.body?.categoryId === undefined ? { id: current.category_id } : getUserCategory(db, req.session.userId, Number(req.body.categoryId));
       const tags = req.body?.tags === undefined ? db.prepare('SELECT tag FROM bookmark_tags WHERE bookmark_id = ?').all(bookmarkId).map((item) => item.tag) : normalizeTags(req.body.tags);
+      const status = req.body?.status === undefined ? current.status : validateBookmarkStatus(req.body.status);
+      const isStarred = req.body?.isStarred === undefined ? Boolean(current.is_starred) : validateBookmarkBoolean(req.body.isStarred, '星标');
+      const isPinned = req.body?.isPinned === undefined ? Boolean(current.is_pinned) : validateBookmarkBoolean(req.body.isPinned, '置顶');
       if (title.length > 300) throw new ValidationError('标题不能超过 300 个字符', 'INVALID_TITLE');
       if (markdown.length > 2 * 1024 * 1024) throw new ValidationError('Markdown 不能超过 2 MiB', 'MARKDOWN_TOO_LARGE');
       const update = db.transaction(() => {
-        db.prepare('UPDATE bookmarks SET title = ?, markdown = ?, category_id = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(title, markdown, category.id, new Date().toISOString(), bookmarkId, req.session.userId);
+        db.prepare('UPDATE bookmarks SET title = ?, markdown = ?, category_id = ?, status = ?, is_starred = ?, is_pinned = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(title, markdown, category.id, status, isStarred ? 1 : 0, isPinned ? 1 : 0, new Date().toISOString(), bookmarkId, req.session.userId);
         db.prepare('DELETE FROM bookmark_tags WHERE bookmark_id = ?').run(bookmarkId);
         insertTags(db, bookmarkId, tags);
         return findBookmark(db, req.session.userId, bookmarkId);
@@ -531,4 +559,4 @@ function createApp(options = {}) {
   return app;
 }
 
-module.exports = { createApp, ValidationError, normalizeUsername, normalizeTags, SESSION_MAX_AGE };
+module.exports = { createApp, ValidationError, normalizeUsername, normalizeTags, validateBookmarkStatus, validateBookmarkBoolean, SESSION_MAX_AGE };
