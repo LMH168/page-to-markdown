@@ -5,6 +5,22 @@ const path = require('node:path');
 const Database = require('better-sqlite3');
 
 const DEFAULT_CATEGORY_NAME = '未分类';
+const DEFAULT_CATEGORY_KEY = 'uncategorized';
+
+// 预置分类只保存稳定 key，名称允许用户修改，规则分类不会依赖展示文案。
+const PRESET_CATEGORIES = [
+  { key: 'development', name: '技术开发' },
+  { key: 'ai', name: 'AI / 机器学习' },
+  { key: 'learning', name: '学习教程' },
+  { key: 'product-design', name: '产品设计' },
+  { key: 'news', name: '新闻资讯' },
+  { key: 'reading', name: '阅读文章' },
+  { key: 'tools', name: '工具资源' },
+  { key: 'productivity', name: '工作效率' },
+  { key: 'business', name: '财经商业' },
+  { key: 'life', name: '娱乐生活' },
+  { key: DEFAULT_CATEGORY_KEY, name: DEFAULT_CATEGORY_NAME },
+];
 
 /**
  * 将数据库文件所在目录创建出来，避免首次启动因目录不存在失败。
@@ -28,6 +44,7 @@ function createDatabase(filename) {
       username TEXT NOT NULL,
       username_key TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
+      preset_categories_initialized INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -36,6 +53,7 @@ function createDatabase(filename) {
       id INTEGER PRIMARY KEY,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       name TEXT NOT NULL COLLATE NOCASE,
+      preset_key TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       UNIQUE(user_id, name)
@@ -69,7 +87,58 @@ function createDatabase(filename) {
     CREATE INDEX IF NOT EXISTS idx_bookmarks_updated_at ON bookmarks(updated_at);
     CREATE INDEX IF NOT EXISTS idx_bookmark_tags_tag ON bookmark_tags(tag);
   `);
+  migrateSchema(db);
   return db;
 }
 
-module.exports = { createDatabase, DEFAULT_CATEGORY_NAME };
+/**
+ * 给旧数据库补充分类稳定 key 和初始化标记；迁移只加字段，不重建表也不动收藏数据。
+ */
+function migrateSchema(db) {
+  const categoryColumns = db.prepare('PRAGMA table_info(categories)').all().map((column) => column.name);
+  if (!categoryColumns.includes('preset_key')) db.exec('ALTER TABLE categories ADD COLUMN preset_key TEXT');
+  const userColumns = db.prepare('PRAGMA table_info(users)').all().map((column) => column.name);
+  if (!userColumns.includes('preset_categories_initialized')) db.exec('ALTER TABLE users ADD COLUMN preset_categories_initialized INTEGER NOT NULL DEFAULT 0');
+  db.prepare('UPDATE categories SET preset_key = ? WHERE lower(name) = lower(?) AND (preset_key IS NULL OR preset_key = \'\')').run(DEFAULT_CATEGORY_KEY, DEFAULT_CATEGORY_NAME);
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_categories_user_preset_key ON categories(user_id, preset_key) WHERE preset_key IS NOT NULL');
+}
+
+/**
+ * 为单个用户一次性创建缺失的预置分类；完成后不再自动恢复用户主动删除的分类。
+ */
+function ensurePresetCategories(db, userId, now = new Date().toISOString()) {
+  const user = db.prepare('SELECT preset_categories_initialized AS initialized FROM users WHERE id = ?').get(userId);
+  if (!user || user.initialized) return;
+  const initialize = db.transaction(() => {
+    for (const preset of PRESET_CATEGORIES) {
+      const byKey = db.prepare('SELECT id FROM categories WHERE user_id = ? AND preset_key = ?').get(userId, preset.key);
+      if (byKey) continue;
+      const byName = db.prepare('SELECT id FROM categories WHERE user_id = ? AND name = ? COLLATE NOCASE').get(userId, preset.name);
+      if (byName) {
+        // 除了系统默认分类外，同名自定义分类保持原样，避免迁移悄悄改变用户语义。
+        if (preset.key === DEFAULT_CATEGORY_KEY) {
+          db.prepare('UPDATE categories SET preset_key = ?, updated_at = ? WHERE id = ? AND (preset_key IS NULL OR preset_key = \'\')').run(preset.key, now, byName.id);
+        }
+        continue;
+      }
+      db.prepare('INSERT INTO categories (user_id, name, preset_key, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(userId, preset.name, preset.key, now, now);
+    }
+    db.prepare('UPDATE users SET preset_categories_initialized = 1, updated_at = ? WHERE id = ?').run(now, userId);
+  });
+  initialize();
+}
+
+/** 为所有历史用户执行一次预置分类初始化迁移。 */
+function ensurePresetCategoriesForAllUsers(db) {
+  const users = db.prepare('SELECT id FROM users WHERE preset_categories_initialized = 0').all();
+  for (const user of users) ensurePresetCategories(db, user.id);
+}
+
+module.exports = {
+  createDatabase,
+  DEFAULT_CATEGORY_NAME,
+  DEFAULT_CATEGORY_KEY,
+  PRESET_CATEGORIES,
+  ensurePresetCategories,
+  ensurePresetCategoriesForAllUsers,
+};

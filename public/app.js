@@ -1,6 +1,6 @@
 // 本文件负责浏览器端状态管理、API 调用和页面交互，不包含服务端信任逻辑。
 
-const state = { user: null, categories: [], bookmarks: [], selectedId: null, selected: null, searchTimer: null, exporting: false, directoryHandle: null, theme: 'light' };
+const state = { user: null, categories: [], bookmarks: [], tags: [], tagDrafts: { new: [], detail: [] }, selectedId: null, selected: null, searchTimer: null, exporting: false, directoryHandle: null, theme: 'light' };
 const $ = (selector) => document.querySelector(selector);
 const EXPORT_DB_NAME = 'page-to-markdown-export';
 const EXPORT_STORE_NAME = 'directories';
@@ -59,6 +59,120 @@ function toast(message, type = 'info') {
   element.classList.add('is-visible');
   window.clearTimeout(toast.timer);
   toast.timer = window.setTimeout(() => element.classList.remove('is-visible'), 3500);
+}
+
+/** 统一标签编辑器的输入格式，前端只负责交互，最终校验仍由服务端完成。 */
+function normalizeDraftTags(value) {
+  const source = Array.isArray(value) ? value : String(value || '').split(',');
+  const tags = [];
+  for (const raw of source) {
+    const tag = String(raw || '').trim().normalize('NFC');
+    if (tag && !tags.some((item) => item.toLowerCase() === tag.toLowerCase())) tags.push(tag);
+  }
+  return tags.slice(0, 20);
+}
+
+/** 返回指定标签编辑器当前的标签数组。 */
+function getTagValues(kind) {
+  return state.tagDrafts[kind] || [];
+}
+
+/** 读取输入框中尚未按回车提交的最后一个标签，保证直接点击保存也不会丢失。 */
+function readDraftTags(kind) {
+  const input = $(`#${kind === 'new' ? 'newTagsInput' : 'detailTags'}`);
+  return normalizeDraftTags([...getTagValues(kind), ...(input?.value || '').split(',')]);
+}
+
+/** 渲染标签胶囊和可访问的删除按钮，避免使用不可键盘操作的 div。 */
+function renderTagEditor(kind) {
+  const list = $(`#${kind === 'new' ? 'newTagList' : 'detailTagList'}`);
+  if (!list) return;
+  list.replaceChildren();
+  for (const tag of getTagValues(kind)) {
+    const chip = document.createElement('span');
+    chip.className = 'tag-chip';
+    const label = document.createElement('span');
+    label.className = 'tag-chip-label';
+    label.textContent = tag;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'tag-chip-remove';
+    remove.setAttribute('aria-label', `删除标签：${tag}`);
+    remove.title = `删除标签：${tag}`;
+    remove.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"/></svg>';
+    remove.addEventListener('click', () => {
+      state.tagDrafts[kind] = getTagValues(kind).filter((item) => item.toLowerCase() !== tag.toLowerCase());
+      renderTagEditor(kind);
+      renderTagSuggestions(kind);
+      if (kind === 'detail') markDetailDirty();
+    });
+    chip.append(label, remove);
+    list.append(chip);
+  }
+}
+
+/** 将标签加入编辑器，回车、逗号和建议按钮都复用这条路径。 */
+function addDraftTags(kind, values) {
+  const next = normalizeDraftTags([...getTagValues(kind), ...values]);
+  state.tagDrafts[kind] = next;
+  renderTagEditor(kind);
+  renderTagSuggestions(kind);
+  if (kind === 'detail') markDetailDirty();
+}
+
+/** 设置编辑器标签，用于加载收藏详情和清空新建表单。 */
+function setDraftTags(kind, values) {
+  state.tagDrafts[kind] = normalizeDraftTags(values);
+  renderTagEditor(kind);
+  renderTagSuggestions(kind);
+}
+
+/** 根据历史标签、域名和标题生成建议；建议必须点击后才会写入。 */
+function getTagSuggestions(kind) {
+  const values = getTagValues(kind).map((tag) => tag.toLowerCase());
+  const suggestions = [];
+  const add = (value) => {
+    const tag = String(value || '').trim().normalize('NFC');
+    if (tag && !values.includes(tag.toLowerCase()) && !suggestions.some((item) => item.toLowerCase() === tag.toLowerCase())) suggestions.push(tag);
+  };
+  for (const item of state.tags.slice(0, 8)) add(item.tag);
+  const source = kind === 'detail' && state.selected
+    ? state.selected
+    : kind === 'new'
+      ? { url: $('#bookmarkForm input[name="url"]')?.value || '', title: '' }
+      : null;
+  if (source) {
+    try { add(new URL(source.url).hostname.replace(/^www\./i, '')); } catch { /* URL 已在服务端校验，异常时忽略建议。 */ }
+    for (const word of String(source.title || '').match(/[\p{L}\p{N}][\p{L}\p{N}_-]{2,}/gu) || []) add(word);
+  }
+  return suggestions.slice(0, 8);
+}
+
+/** 渲染可点击的标签建议按钮，确保触摸和键盘都能完成添加。 */
+function renderTagSuggestions(kind) {
+  const container = $(`#${kind === 'new' ? 'newTagSuggestions' : 'detailTagSuggestions'}`);
+  if (!container) return;
+  container.replaceChildren();
+  for (const tag of getTagSuggestions(kind)) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'tag-suggestion';
+    button.textContent = `+ ${tag}`;
+    button.setAttribute('aria-label', `添加标签：${tag}`);
+    button.addEventListener('click', () => addDraftTags(kind, [tag]));
+    container.append(button);
+  }
+}
+
+/** 处理标签输入中的回车、逗号和粘贴文本，减少用户手动整理标签的负担。 */
+function handleTagInput(kind, event) {
+  const input = event.currentTarget;
+  if (event.key === 'Enter' || event.key === ',') {
+    event.preventDefault();
+    const values = input.value.split(',');
+    input.value = '';
+    addDraftTags(kind, values);
+  }
 }
 
 /** 统一切换按钮加载态，避免异步操作期间用户重复提交。 */
@@ -128,7 +242,7 @@ function readExportDraft() {
     url: state.selected?.url || '',
     categoryId: category.value,
     categoryName: category.selectedOptions[0]?.textContent?.trim() || state.selected?.categoryName || '',
-    tags: normalizeExportTags($('#detailTags').value),
+    tags: normalizeExportTags(readDraftTags('detail')),
     markdown: $('#detailMarkdown').value,
     fetchedAt: state.selected?.fetchedAt || '',
   };
@@ -453,6 +567,11 @@ function setLoggedIn(loggedIn) {
     state.directoryHandle = null;
     state.selected = null;
     state.selectedId = null;
+    state.tags = [];
+    state.tagDrafts = { new: [], detail: [] };
+    setDraftTags('new', []);
+    setDraftTags('detail', []);
+    $('#tagFilter').replaceChildren(new Option('全部标签', ''));
   }
 }
 
@@ -488,7 +607,7 @@ function renderCategoryOptions() {
     const name = document.createElement('span');
     name.textContent = category.name;
     row.append(name);
-    if (category.name !== '未分类') {
+    if (category.presetKey !== 'uncategorized') {
       const rename = document.createElement('button');
       rename.className = 'text-button';
       rename.type = 'button';
@@ -512,13 +631,30 @@ async function loadCategories() {
   renderCategoryOptions();
 }
 
+/** 拉取当前用户历史标签并刷新筛选和建议。 */
+async function loadTags() {
+  const payload = await api('/api/tags?limit=50');
+  state.tags = payload.tags || [];
+  const filter = $('#tagFilter');
+  if (filter) {
+    const current = filter.value;
+    filter.replaceChildren(new Option('全部标签', ''));
+    for (const item of state.tags) filter.append(new Option(`${item.tag} (${item.count})`, item.tag));
+    if ([...filter.options].some((option) => option.value === current)) filter.value = current;
+  }
+  renderTagSuggestions('new');
+  renderTagSuggestions('detail');
+}
+
 /** 根据搜索和分类筛选条件拉取收藏列表。 */
 async function loadBookmarks() {
   const params = new URLSearchParams();
   const q = $('#searchInput').value.trim();
   const category = $('#categoryFilter').value;
+  const tag = $('#tagFilter').value;
   if (q) params.set('q', q);
   if (category) params.set('category', category);
+  if (tag) params.set('tag', tag);
   const payload = await api(`/api/bookmarks?${params.toString()}`);
   state.bookmarks = payload.bookmarks;
   renderBookmarkList();
@@ -574,7 +710,7 @@ async function selectBookmark(id) {
     $('#detailUrl').textContent = state.selected.url;
     $('#detailUrl').href = state.selected.url;
     $('#detailCategory').value = String(state.selected.categoryId);
-    $('#detailTags').value = state.selected.tags.join(', ');
+    setDraftTags('detail', state.selected.tags);
     $('#detailMarkdown').value = state.selected.markdown;
     $('#detailReading').innerHTML = state.selected.renderedHtml;
     $('#detailUpdated').textContent = `更新于 ${new Date(state.selected.updatedAt).toLocaleString()}`;
@@ -601,13 +737,15 @@ async function createBookmark(event) {
   event.preventDefault();
   const formElement = event.currentTarget;
   const form = new FormData(formElement);
-  const tags = String(form.get('tags') || '').split(',').map((tag) => tag.trim()).filter(Boolean);
+  const tags = readDraftTags('new');
   const button = formElement.querySelector('button[type="submit"]');
   setButtonBusy(button, true, '正在提取');
   try {
     const payload = await api('/api/bookmarks', { method: 'POST', body: JSON.stringify({ url: form.get('url'), categoryId: Number(form.get('categoryId')), tags }) });
     formElement.reset();
+    setDraftTags('new', []);
     toast(payload.bookmark.fetchStatus === 'failed' ? '已保存网址，但正文提取失败' : '收藏成功', payload.bookmark.fetchStatus === 'failed' ? 'warning' : 'success');
+    await loadTags();
     await loadBookmarks();
     await selectBookmark(payload.bookmark.id);
   } catch (error) {
@@ -626,7 +764,7 @@ async function saveBookmark(options = {}) {
   try {
     const payload = await api(`/api/bookmarks/${state.selectedId}`, {
       method: 'PATCH',
-      body: JSON.stringify({ title: $('#detailTitle').value, markdown: $('#detailMarkdown').value, categoryId: Number($('#detailCategory').value), tags: $('#detailTags').value.split(',').map((tag) => tag.trim()).filter(Boolean) }),
+      body: JSON.stringify({ title: $('#detailTitle').value, markdown: $('#detailMarkdown').value, categoryId: Number($('#detailCategory').value), tags: readDraftTags('detail') }),
     });
     state.selected = payload.bookmark;
     $('#detailReading').innerHTML = state.selected.renderedHtml;
@@ -641,6 +779,7 @@ async function saveBookmark(options = {}) {
     await loadBookmarks().catch((error) => {
       if (options.announce !== false) toast(`保存成功，但列表刷新失败：${error.message}`, 'warning');
     });
+    await loadTags().catch(() => {});
     return state.selected;
   } catch (error) {
     if (options.announce !== false) toast(error.message, 'error');
@@ -661,6 +800,25 @@ async function refetchBookmark() {
     await selectBookmark(state.selectedId);
     toast(state.selected.fetchStatus === 'failed' ? `重新抓取失败：${state.selected.fetchError}` : '重新抓取成功', state.selected.fetchStatus === 'failed' ? 'warning' : 'success');
     await loadBookmarks();
+  } catch (error) {
+    toast(error.message, 'error');
+  } finally {
+    setButtonBusy(button, false);
+  }
+}
+
+/** 重新匹配当前收藏分类，仅在用户主动点击时覆盖现有分类。 */
+async function recategorizeBookmark() {
+  if (!state.selectedId) return;
+  const button = $('#recategorizeButton');
+  setButtonBusy(button, true, '正在匹配');
+  try {
+    const payload = await api(`/api/bookmarks/${state.selectedId}/recategorize`, { method: 'POST' });
+    state.selected = payload.bookmark;
+    await selectBookmark(state.selectedId);
+    await loadCategories();
+    await loadBookmarks();
+    toast(payload.classification?.matched ? `已匹配到「${payload.bookmark.categoryName}」` : '未找到可靠匹配，已归入未分类', payload.classification?.matched ? 'success' : 'warning');
   } catch (error) {
     toast(error.message, 'error');
   } finally {
@@ -767,6 +925,7 @@ async function enterApp(user) {
   $('#userAvatar').textContent = String(user.username || '?').trim().slice(0, 1).toUpperCase();
   setLoggedIn(true);
   await loadCategories();
+  await loadTags();
   await loadBookmarks();
 }
 
@@ -812,6 +971,7 @@ function bindEvents() {
   });
   $('#themeToggle').addEventListener('click', () => applyTheme(state.theme === 'dark' ? 'light' : 'dark', true));
   $('#categoryFilter').addEventListener('change', () => loadBookmarks().catch((error) => toast(error.message, 'error')));
+  $('#tagFilter').addEventListener('change', () => loadBookmarks().catch((error) => toast(error.message, 'error')));
   $('#searchInput').addEventListener('input', () => {
     window.clearTimeout(state.searchTimer);
     state.searchTimer = window.setTimeout(() => loadBookmarks().catch((error) => toast(error.message, 'error')), 250);
@@ -820,12 +980,16 @@ function bindEvents() {
   $('#exportButton').addEventListener('click', exportMarkdown);
   $('#exportDirectoryButton').addEventListener('click', selectExportDirectory);
   $('#refetchButton').addEventListener('click', refetchBookmark);
+  $('#recategorizeButton').addEventListener('click', recategorizeBookmark);
   $('#deleteButton').addEventListener('click', deleteBookmark);
   $('#backToListButton').addEventListener('click', showBookmarkList);
   $('#mobileEditorTab').addEventListener('click', () => setDetailPane('editor'));
   $('#mobilePreviewTab').addEventListener('click', () => setDetailPane('preview'));
   $('#detailTitle').addEventListener('input', markDetailDirty);
   $('#detailCategory').addEventListener('change', markDetailDirty);
+  $('#newTagsInput').addEventListener('keydown', (event) => handleTagInput('new', event));
+  $('#bookmarkForm input[name="url"]').addEventListener('input', () => renderTagSuggestions('new'));
+  $('#detailTags').addEventListener('keydown', (event) => handleTagInput('detail', event));
   $('#detailTags').addEventListener('input', markDetailDirty);
   $('#detailMarkdown').addEventListener('input', updateLocalPreview);
 }

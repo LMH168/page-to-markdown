@@ -8,7 +8,14 @@ const Database = require('better-sqlite3');
 const bcrypt = require('bcryptjs');
 const { marked } = require('marked');
 const sanitizeHtml = require('sanitize-html');
-const { createDatabase, DEFAULT_CATEGORY_NAME } = require('./db');
+const {
+  createDatabase,
+  DEFAULT_CATEGORY_NAME,
+  DEFAULT_CATEGORY_KEY,
+  ensurePresetCategories,
+  ensurePresetCategoriesForAllUsers,
+} = require('./db');
+const { classifyBookmark } = require('./categorizer');
 const { FetchError, fetchAndExtract, normalizeUrl } = require('./fetcher');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -87,7 +94,7 @@ function safeUser(row) {
  * 为当前用户获取分类，统一执行资源归属校验。
  */
 function getUserCategory(db, userId, categoryId) {
-  const category = db.prepare('SELECT id, user_id, name FROM categories WHERE id = ? AND user_id = ?').get(categoryId, userId);
+  const category = db.prepare('SELECT id, user_id, name, preset_key FROM categories WHERE id = ? AND user_id = ?').get(categoryId, userId);
   if (!category) throw new ValidationError('分类不存在或无权访问', 'CATEGORY_NOT_FOUND');
   return category;
 }
@@ -96,7 +103,7 @@ function getUserCategory(db, userId, categoryId) {
  * 获取用户的默认“未分类”，所有收藏都必须归属一个分类。
  */
 function getDefaultCategory(db, userId) {
-  const category = db.prepare('SELECT id, user_id, name FROM categories WHERE user_id = ? AND name = ? COLLATE NOCASE').get(userId, DEFAULT_CATEGORY_NAME);
+  const category = db.prepare('SELECT id, user_id, name, preset_key FROM categories WHERE user_id = ? AND (preset_key = ? OR name = ? COLLATE NOCASE) ORDER BY CASE WHEN preset_key = ? THEN 0 ELSE 1 END LIMIT 1').get(userId, DEFAULT_CATEGORY_KEY, DEFAULT_CATEGORY_NAME, DEFAULT_CATEGORY_KEY);
   if (!category) throw new Error('用户缺少默认分类');
   return category;
 }
@@ -112,6 +119,7 @@ function serializeBookmark(db, row, includeRendered = false, includeMarkdown = i
     title: row.title,
     categoryId: Number(row.category_id),
     categoryName: row.category_name,
+    categoryPresetKey: row.category_preset_key || null,
     tags,
     fetchStatus: row.fetch_status,
     fetchError: row.fetch_error,
@@ -142,7 +150,7 @@ function serializeBookmark(db, row, includeRendered = false, includeMarkdown = i
  */
 function findBookmark(db, userId, bookmarkId) {
   return db.prepare(`
-    SELECT b.*, c.name AS category_name
+    SELECT b.*, c.name AS category_name, c.preset_key AS category_preset_key
     FROM bookmarks b
     JOIN categories c ON c.id = b.category_id
     WHERE b.id = ? AND b.user_id = ?
@@ -162,6 +170,8 @@ function insertTags(db, bookmarkId, tags) {
  */
 function createApp(options = {}) {
   const db = options.db || createDatabase(options.dbPath || process.env.DB_PATH || './data/app.sqlite');
+  // 服务启动时只为尚未初始化的历史用户补齐分类，避免恢复用户主动删除的预置分类。
+  ensurePresetCategoriesForAllUsers(db);
   const sessionPath = options.sessionDbPath || process.env.SESSION_DB_PATH || './data/sessions.sqlite';
   const sessionDb = options.sessionDb || new Database(sessionPath);
   const inviteCode = options.inviteCode ?? process.env.APP_INVITE_CODE;
@@ -215,10 +225,10 @@ function createApp(options = {}) {
       const createUser = db.transaction(() => {
         const result = db.prepare('INSERT INTO users (username, username_key, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run(username.display, username.key, passwordHash, now, now);
         const userId = Number(result.lastInsertRowid);
-        db.prepare('INSERT INTO categories (user_id, name, created_at, updated_at) VALUES (?, ?, ?, ?)').run(userId, DEFAULT_CATEGORY_NAME, now, now);
         return db.prepare('SELECT id, username FROM users WHERE id = ?').get(userId);
       });
       const user = createUser();
+      ensurePresetCategories(db, user.id, now);
       req.session.userId = user.id;
       return res.status(201).json({ user: safeUser(user) });
     } catch (error) {
@@ -270,8 +280,26 @@ function createApp(options = {}) {
   });
 
   app.get('/api/categories', requireAuth, (req, res) => {
-    const categories = db.prepare('SELECT id, name, created_at AS createdAt, updated_at AS updatedAt FROM categories WHERE user_id = ? ORDER BY CASE WHEN name = ? THEN 0 ELSE 1 END, name COLLATE NOCASE').all(req.session.userId, DEFAULT_CATEGORY_NAME);
+    const categories = db.prepare('SELECT id, name, preset_key AS presetKey, created_at AS createdAt, updated_at AS updatedAt FROM categories WHERE user_id = ? ORDER BY CASE WHEN preset_key = ? THEN 0 ELSE 1 END, name COLLATE NOCASE').all(req.session.userId, DEFAULT_CATEGORY_KEY);
     return res.json({ categories: categories.map((category) => ({ ...category, id: Number(category.id) })) });
+  });
+
+  /** 返回当前用户已有标签及使用次数，供标签联想使用。 */
+  app.get('/api/tags', requireAuth, (req, res) => {
+    const query = String(req.query.q || '').trim().normalize('NFC').toLowerCase();
+    const requestedLimit = Number(req.query.limit || 30);
+    const limit = Number.isFinite(requestedLimit) ? Math.min(Math.max(Math.trunc(requestedLimit), 1), 50) : 30;
+    const search = `%${query}%`;
+    const tags = db.prepare(`
+      SELECT bt.tag, COUNT(*) AS count
+      FROM bookmark_tags bt
+      JOIN bookmarks b ON b.id = bt.bookmark_id
+      WHERE b.user_id = ? AND (? = '' OR lower(bt.tag) LIKE ?)
+      GROUP BY lower(bt.tag)
+      ORDER BY count DESC, bt.tag COLLATE NOCASE
+      LIMIT ?
+    `).all(req.session.userId, query, search, limit);
+    return res.json({ tags: tags.map((tag) => ({ tag: tag.tag, count: Number(tag.count) })) });
   });
 
   app.post('/api/categories', requireAuth, (req, res, next) => {
@@ -280,7 +308,7 @@ function createApp(options = {}) {
       if (name.toLowerCase() === DEFAULT_CATEGORY_NAME.toLowerCase()) return sendError(res, 409, 'CATEGORY_EXISTS', '默认分类已存在');
       const now = new Date().toISOString();
       const result = db.prepare('INSERT INTO categories (user_id, name, created_at, updated_at) VALUES (?, ?, ?, ?)').run(req.session.userId, name, now, now);
-      return res.status(201).json({ category: { id: Number(result.lastInsertRowid), name } });
+      return res.status(201).json({ category: { id: Number(result.lastInsertRowid), name, presetKey: null } });
     } catch (error) {
       if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') return sendError(res, 409, 'CATEGORY_EXISTS', '分类已存在');
       if (error instanceof ValidationError) return sendError(res, 422, error.code, error.message);
@@ -291,7 +319,7 @@ function createApp(options = {}) {
   app.patch('/api/categories/:id', requireAuth, (req, res, next) => {
     try {
       const category = getUserCategory(db, req.session.userId, Number(req.params.id));
-      if (category.name.toLowerCase() === DEFAULT_CATEGORY_NAME.toLowerCase()) return sendError(res, 409, 'DEFAULT_CATEGORY_PROTECTED', '默认分类不能重命名');
+      if (category.preset_key === DEFAULT_CATEGORY_KEY) return sendError(res, 409, 'DEFAULT_CATEGORY_PROTECTED', '默认分类不能重命名');
       const name = validateCategoryName(req.body?.name);
       const now = new Date().toISOString();
       db.prepare('UPDATE categories SET name = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(name, now, category.id, req.session.userId);
@@ -306,7 +334,7 @@ function createApp(options = {}) {
   app.delete('/api/categories/:id', requireAuth, (req, res, next) => {
     try {
       const category = getUserCategory(db, req.session.userId, Number(req.params.id));
-      if (category.name.toLowerCase() === DEFAULT_CATEGORY_NAME.toLowerCase()) return sendError(res, 409, 'DEFAULT_CATEGORY_PROTECTED', '默认分类不能删除');
+      if (category.preset_key === DEFAULT_CATEGORY_KEY) return sendError(res, 409, 'DEFAULT_CATEGORY_PROTECTED', '默认分类不能删除');
       const fallback = getDefaultCategory(db, req.session.userId);
       const remove = db.transaction(() => {
         db.prepare('UPDATE bookmarks SET category_id = ?, updated_at = ? WHERE category_id = ? AND user_id = ?').run(fallback.id, new Date().toISOString(), category.id, req.session.userId);
@@ -326,7 +354,7 @@ function createApp(options = {}) {
     const tag = String(req.query.tag || '').trim().toLowerCase();
     const search = `%${q}%`;
     const rows = db.prepare(`
-      SELECT DISTINCT b.*, c.name AS category_name
+      SELECT DISTINCT b.*, c.name AS category_name, c.preset_key AS category_preset_key
       FROM bookmarks b
       JOIN categories c ON c.id = b.category_id
       WHERE b.user_id = ?
@@ -348,7 +376,7 @@ function createApp(options = {}) {
       const { url, normalizedUrl } = normalizeUrl(req.body?.url);
       const duplicate = db.prepare('SELECT id FROM bookmarks WHERE user_id = ? AND normalized_url = ?').get(req.session.userId, normalizedUrl);
       if (duplicate) return sendError(res, 409, 'DUPLICATE_URL', '该网址已经收藏', { existingId: Number(duplicate.id) });
-      const category = req.body?.categoryId ? getUserCategory(db, req.session.userId, Number(req.body.categoryId)) : getDefaultCategory(db, req.session.userId);
+      const requestedCategory = req.body?.categoryId ? getUserCategory(db, req.session.userId, Number(req.body.categoryId)) : getDefaultCategory(db, req.session.userId);
       const tags = normalizeTags(req.body?.tags);
       const manualMarkdown = String(req.body?.markdown || '').trim();
       let title = '';
@@ -370,6 +398,13 @@ function createApp(options = {}) {
         fetchStatus = 'failed';
         fetchError = error.message || '网页抓取失败';
       }
+      let category = requestedCategory;
+      let classification = { matched: false, score: 0, matchedFields: [], ruleKey: null, reason: 'manual-category' };
+      if (requestedCategory.preset_key === DEFAULT_CATEGORY_KEY) {
+        const categories = db.prepare('SELECT id, user_id, name, preset_key FROM categories WHERE user_id = ?').all(req.session.userId);
+        classification = classifyBookmark({ url, title, markdown, categories });
+        if (classification.category) category = classification.category;
+      }
       const now = new Date().toISOString();
       const create = db.transaction(() => {
         const result = db.prepare(`
@@ -380,7 +415,16 @@ function createApp(options = {}) {
         insertTags(db, bookmarkId, tags);
         return findBookmark(db, req.session.userId, bookmarkId);
       });
-      return res.status(201).json({ bookmark: serializeBookmark(db, create(), true) });
+      const created = create();
+      return res.status(201).json({
+        bookmark: serializeBookmark(db, created, true),
+        classification: {
+          matched: Boolean(classification.matched),
+          score: classification.score || 0,
+          matchedFields: classification.matchedFields || [],
+          ruleKey: classification.ruleKey || null,
+        },
+      });
     } catch (error) {
       if (error instanceof ValidationError || error instanceof FetchError) return sendError(res, 422, error.code, error.message);
       return next(error);
@@ -413,6 +457,32 @@ function createApp(options = {}) {
       return res.json({ bookmark: serializeBookmark(db, update(), true) });
     } catch (error) {
       if (error instanceof ValidationError) return sendError(res, error.code === 'BOOKMARK_NOT_FOUND' ? 404 : 422, error.code, error.message);
+      return next(error);
+    }
+  });
+
+  /** 按用户明确操作重新匹配当前收藏分类，允许覆盖之前的手动分类。 */
+  app.post('/api/bookmarks/:id/recategorize', requireAuth, (req, res, next) => {
+    try {
+      const bookmarkId = Number(req.params.id);
+      const current = findBookmark(db, req.session.userId, bookmarkId);
+      if (!current) return sendError(res, 404, 'BOOKMARK_NOT_FOUND', '收藏不存在或无权访问');
+      const categories = db.prepare('SELECT id, user_id, name, preset_key FROM categories WHERE user_id = ?').all(req.session.userId);
+      const classification = classifyBookmark({ url: current.url, title: current.title, markdown: current.markdown, categories });
+      const fallback = getDefaultCategory(db, req.session.userId);
+      const target = classification.category || fallback;
+      db.prepare('UPDATE bookmarks SET category_id = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(target.id, new Date().toISOString(), bookmarkId, req.session.userId);
+      const updated = findBookmark(db, req.session.userId, bookmarkId);
+      return res.json({
+        bookmark: serializeBookmark(db, updated, true),
+        classification: {
+          matched: Boolean(classification.matched),
+          score: classification.score || 0,
+          matchedFields: classification.matchedFields || [],
+          ruleKey: classification.ruleKey || null,
+        },
+      });
+    } catch (error) {
       return next(error);
     }
   });
