@@ -223,6 +223,49 @@ function supportsDirectoryExport() {
   return Boolean(window.isSecureContext && typeof window.showDirectoryPicker === 'function');
 }
 
+/** 更新导出目录的可见状态，只展示目录名，不暴露用户本地完整路径。 */
+function updateExportDirectoryStatus(status = 'unset', handle = state.directoryHandle) {
+  const element = $('#exportDirectoryStatus');
+  if (!element) return;
+  element.dataset.state = status;
+  if (status === 'loading') {
+    element.textContent = '正在读取默认目录…';
+  } else if (status === 'ready' && handle?.name) {
+    element.textContent = `当前目录：${handle.name}`;
+  } else if (status === 'permission' && handle?.name) {
+    element.textContent = `目录授权已失效：${handle.name}`;
+  } else if (status === 'unsupported') {
+    element.textContent = '当前仅支持普通下载';
+  } else {
+    element.textContent = '未设置默认目录';
+  }
+}
+
+/** 登录后恢复当前用户的目录状态，避免不同用户看到上一位用户的目录信息。 */
+async function refreshExportDirectoryStatus() {
+  if (!state.user) return;
+  if (!supportsDirectoryExport()) {
+    updateExportDirectoryStatus('unsupported');
+    return;
+  }
+  updateExportDirectoryStatus('loading');
+  const handle = await loadStoredDirectoryHandle();
+  if (!state.user) return;
+  state.directoryHandle = handle;
+  if (!handle) {
+    updateExportDirectoryStatus('unset');
+    return;
+  }
+  try {
+    const permission = typeof handle.queryPermission === 'function'
+      ? await handle.queryPermission({ mode: 'readwrite' })
+      : 'granted';
+    updateExportDirectoryStatus(permission === 'denied' ? 'permission' : 'ready', handle);
+  } catch {
+    updateExportDirectoryStatus('permission', handle);
+  }
+}
+
 /** 规范化详情页标签，导出时去空格、去重并保留用户可读写法。 */
 function normalizeExportTags(value) {
   const source = Array.isArray(value) ? value : String(value || '').split(',');
@@ -358,6 +401,7 @@ async function chooseExportDirectory() {
     const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
     state.directoryHandle = handle;
     await storeDirectoryHandle(handle);
+    updateExportDirectoryStatus('ready', handle);
     return handle;
   } catch (error) {
     if (error.name === 'AbortError') throw exportError('EXPORT_CANCELLED', '已取消选择导出目录');
@@ -371,12 +415,16 @@ async function ensureExportDirectory(forceChoose = false) {
   if (forceChoose) return chooseExportDirectory();
   if (!state.directoryHandle) state.directoryHandle = await loadStoredDirectoryHandle();
   if (!state.directoryHandle) return chooseExportDirectory();
+  updateExportDirectoryStatus('ready', state.directoryHandle);
   if (typeof state.directoryHandle.queryPermission !== 'function') return state.directoryHandle;
   let permission = await state.directoryHandle.queryPermission({ mode: 'readwrite' });
   if (permission === 'prompt' && typeof state.directoryHandle.requestPermission === 'function') {
     permission = await state.directoryHandle.requestPermission({ mode: 'readwrite' });
   }
-  if (permission !== 'granted') throw exportError('EXPORT_PERMISSION', '导出目录没有写入权限');
+  if (permission !== 'granted') {
+    updateExportDirectoryStatus('permission', state.directoryHandle);
+    throw exportError('EXPORT_PERMISSION', '导出目录没有写入权限');
+  }
   return state.directoryHandle;
 }
 
@@ -473,6 +521,7 @@ function downloadMarkdownFile(filename, content) {
 async function recoverExportDirectory(filename, content, error) {
   if (error.code === 'EXPORT_CANCELLED') return false;
   if (error.code === 'EXPORT_UNSUPPORTED') {
+    updateExportDirectoryStatus('unsupported');
     downloadMarkdownFile(filename, content);
     toast('当前浏览器不支持目录写入，已下载 Markdown 文件', 'warning');
     return false;
@@ -523,6 +572,7 @@ async function exportMarkdown() {
     const content = buildExportMarkdown(draft);
     const originalFilename = buildExportFilename(draft.title, draft.url);
     if (!supportsDirectoryExport()) {
+      updateExportDirectoryStatus('unsupported');
       downloadMarkdownFile(originalFilename, content);
       toast('当前浏览器不支持目录写入，已下载 Markdown 文件', 'warning');
       return;
@@ -542,6 +592,7 @@ async function exportMarkdown() {
     } catch (error) {
       // 句柄可能在检查通过后失效，清掉旧句柄并只允许恢复重试一次。
       state.directoryHandle = null;
+      updateExportDirectoryStatus('permission');
       directory = await recoverExportDirectory(originalFilename, content, error);
       if (!directory) return;
       filename = await writeExportToDirectory(directory, originalFilename, content);
@@ -562,6 +613,7 @@ async function selectExportDirectory() {
     await chooseExportDirectory();
     toast('默认导出目录已设置', 'success');
   } catch (error) {
+    if (error.code === 'EXPORT_UNSUPPORTED') updateExportDirectoryStatus('unsupported');
     if (error.code !== 'EXPORT_CANCELLED') toast(error.message, 'warning');
   }
 }
@@ -576,6 +628,7 @@ function setLoggedIn(loggedIn) {
     $('#userAvatar').textContent = '';
     $('#appView').classList.remove('is-detail-open');
     state.directoryHandle = null;
+    updateExportDirectoryStatus('unset');
     state.selected = null;
     state.selectedId = null;
     state.selectedBookmarkIds.clear();
@@ -945,7 +998,7 @@ function createFlagButton(kind, active, label, onClick) {
   button.setAttribute('title', label);
   button.setAttribute('aria-pressed', String(Boolean(active)));
   button.innerHTML = kind === 'star'
-    ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.78 5.63 6.22.9-4.5 4.39 1.06 6.2L12 17.2l-5.56 2.92 1.06-6.2 4.5-4.39L12 3Z"/></svg>'
+    ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.78 5.63 6.22.9-4.5 4.39 1.06 6.2L12 17.2l-5.56 2.92 1.06-6.2L3 9.53l6.22-.9L12 3Z"/></svg>'
     : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 4 6 6-2 2-2-2-3 3 3 3-2 2-3-3-5 5-1-1 5-5-3-3 2-2 3 3 3-3-2-2 2-2Z"/></svg>';
   button.addEventListener('click', (event) => {
     event.stopPropagation();
@@ -1208,6 +1261,7 @@ async function enterApp(user) {
   $('#currentUser').textContent = user.username;
   $('#userAvatar').textContent = String(user.username || '?').trim().slice(0, 1).toUpperCase();
   setLoggedIn(true);
+  void refreshExportDirectoryStatus();
   await loadCategories();
   await loadTags();
   await loadBookmarks();

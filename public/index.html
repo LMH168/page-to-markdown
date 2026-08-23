@@ -174,7 +174,7 @@
                   <span>移除标签</span>
                 </button>
                 <button id="bulkStarButton" class="bulk-action-button" type="button" aria-label="批量标记星标" title="批量标记星标">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.78 5.63 6.22.9-4.5 4.39 1.06 6.2L12 17.2l-5.56 2.92 1.06-6.2 4.5-4.39L12 3Z"/></svg>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.78 5.63 6.22.9-4.5 4.39 1.06 6.2L12 17.2l-5.56 2.92 1.06-6.2L3 9.53l6.22-.9L12 3Z"/></svg>
                   <span>标记星标</span>
                 </button>
                 <button id="bulkPinButton" class="bulk-action-button" type="button" aria-label="批量设为置顶" title="批量设为置顶">
@@ -242,10 +242,13 @@
                   <a id="detailUrl" class="source-link" target="_blank" rel="noreferrer"><span class="source-link-text"></span></a>
                 </div>
                 <div class="detail-actions">
-                  <button id="exportDirectoryButton" class="button button-secondary" type="button">
-                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h6l2 2h10v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/><path d="M3 7V5a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2"/></svg>
-                    <span class="button-label">导出目录</span>
-                  </button>
+                  <div class="export-directory-control">
+                    <button id="exportDirectoryButton" class="button button-secondary" type="button" aria-describedby="exportDirectoryStatus">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h6l2 2h10v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/><path d="M3 7V5a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2"/></svg>
+                      <span class="button-label">导出目录</span>
+                    </button>
+                    <span id="exportDirectoryStatus" class="export-directory-status" aria-live="polite">未设置默认目录</span>
+                  </div>
                   <button id="exportButton" class="button button-secondary" type="button">
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>
                     <span class="button-label">导出 MD</span>
@@ -266,14 +269,14 @@
 
               <div id="detailStatus" class="status-line"></div>
               <div class="detail-meta">
-                <label>阅读状态<select id="detailReadingStatus">
+                <label class="detail-field detail-field-status">阅读状态<select id="detailReadingStatus">
                   <option value="unread">未读</option>
                   <option value="reading">阅读中</option>
                   <option value="read">已读</option>
                   <option value="archived">已归档</option>
                 </select></label>
-                <label>分类<select id="detailCategory"></select></label>
-                <label class="tags-field">标签
+                <label class="detail-field detail-field-category">分类<select id="detailCategory"></select></label>
+                <label class="tags-field detail-field detail-field-tags">标签
                   <div class="tag-editor" data-tag-editor="detail">
                     <div id="detailTagList" class="tag-list" aria-live="polite"></div>
                     <input id="detailTags" placeholder="输入后按回车添加" autocomplete="off" aria-describedby="detailTagSuggestions">
@@ -282,7 +285,7 @@
                 </label>
                 <div class="detail-flags" aria-label="收藏重点标记">
                   <button id="detailStarButton" class="flag-button" type="button" aria-pressed="false" title="标记星标">
-                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.78 5.63 6.22.9-4.5 4.39 1.06 6.2L12 17.2l-5.56 2.92 1.06-6.2L3 9.53l6.22-.9L12 3Z"/></svg>
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.78 5.63 6.22.9-4.5 4.39 1.06 6.2L12 17.2l-5.56 2.92 1.06-6.2L3 9.53l6.22-.9L12 3Z"/></svg>
                     <span>星标</span>
                   </button>
                   <button id="detailPinButton" class="flag-button" type="button" aria-pressed="false" title="标记置顶">
