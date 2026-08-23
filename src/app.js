@@ -182,6 +182,44 @@ function insertTags(db, bookmarkId, tags) {
   for (const tag of tags) insert.run(bookmarkId, tag);
 }
 
+/** 校验批量操作 ID，拒绝空数组、重复 ID 和超过列表上限的请求。 */
+function normalizeBulkBookmarkIds(input) {
+  if (!Array.isArray(input) || input.length < 1 || input.length > 100) {
+    throw new ValidationError('收藏 ID 必须是 1-100 个整数', 'INVALID_BULK_IDS');
+  }
+  const ids = input.map((value) => {
+    if (!Number.isInteger(value) || value < 1) throw new ValidationError('收藏 ID 必须是正整数', 'INVALID_BULK_IDS');
+    return value;
+  });
+  if (new Set(ids).size !== ids.length) throw new ValidationError('收藏 ID 不能重复', 'INVALID_BULK_IDS');
+  return ids;
+}
+
+/** 为批量 SQL 构造参数绑定占位符，避免把用户输入拼接进 SQL。 */
+function buildPlaceholders(values) {
+  return values.map(() => '?').join(', ');
+}
+
+/** 校验批量 ID 均属于当前用户；数量不一致时统一隐藏资源存在性。 */
+function getUserBookmarksByIds(db, userId, ids) {
+  const rows = db.prepare(`SELECT * FROM bookmarks WHERE user_id = ? AND id IN (${buildPlaceholders(ids)})`).all(userId, ...ids);
+  if (rows.length !== ids.length) throw new ValidationError('收藏不存在或无权访问', 'BOOKMARK_NOT_FOUND');
+  const byId = new Map(rows.map((row) => [Number(row.id), row]));
+  return ids.map((id) => byId.get(id));
+}
+
+/** 合并单条收藏的标签增删请求，并保证每条收藏最多 20 个标签。 */
+function applyBulkTagChanges(db, bookmarkId, currentTags, addTags, removeTags) {
+  const removeKeys = new Set(removeTags.map((tag) => tag.toLowerCase()));
+  const nextTags = currentTags.filter((tag) => !removeKeys.has(tag.toLowerCase()));
+  for (const tag of addTags) {
+    if (!nextTags.some((current) => current.toLowerCase() === tag.toLowerCase())) nextTags.push(tag);
+  }
+  if (nextTags.length > 20) throw new ValidationError('每条收藏最多保留 20 个标签', 'INVALID_TAGS');
+  db.prepare('DELETE FROM bookmark_tags WHERE bookmark_id = ?').run(bookmarkId);
+  insertTags(db, bookmarkId, nextTags);
+}
+
 /**
  * 创建应用实例，测试和正式服务都通过此函数注入数据库及抓取依赖。
  */
@@ -452,6 +490,64 @@ function createApp(options = {}) {
       });
     } catch (error) {
       if (error instanceof ValidationError || error instanceof FetchError) return sendError(res, 422, error.code, error.message);
+      return next(error);
+    }
+  });
+
+  /** 在单个 SQLite 事务中批量更新收藏，保证用户归属和字段变更原子完成。 */
+  app.patch('/api/bookmarks/bulk', requireAuth, (req, res, next) => {
+    try {
+      const ids = normalizeBulkBookmarkIds(req.body?.ids);
+      const changes = req.body?.changes;
+      if (!changes || typeof changes !== 'object' || Array.isArray(changes)) throw new ValidationError('批量变更必须是对象', 'INVALID_BULK_CHANGES');
+      const allowedKeys = new Set(['status', 'isStarred', 'isPinned', 'categoryId', 'addTags', 'removeTags']);
+      const changeKeys = Object.keys(changes);
+      if (!changeKeys.length || changeKeys.some((key) => !allowedKeys.has(key))) throw new ValidationError('包含不支持的批量变更字段', 'INVALID_BULK_CHANGES');
+      const status = changes.status === undefined ? undefined : validateBookmarkStatus(changes.status);
+      const isStarred = changes.isStarred === undefined ? undefined : validateBookmarkBoolean(changes.isStarred, '星标');
+      const isPinned = changes.isPinned === undefined ? undefined : validateBookmarkBoolean(changes.isPinned, '置顶');
+      const category = changes.categoryId === undefined ? undefined : getUserCategory(db, req.session.userId, Number(changes.categoryId));
+      const addTags = changes.addTags === undefined ? [] : normalizeTags(changes.addTags);
+      const removeTags = changes.removeTags === undefined ? [] : normalizeTags(changes.removeTags);
+      const update = db.transaction(() => {
+        const rows = getUserBookmarksByIds(db, req.session.userId, ids);
+        const updateBookmark = db.prepare('UPDATE bookmarks SET category_id = ?, status = ?, is_starred = ?, is_pinned = ?, updated_at = ? WHERE id = ? AND user_id = ?');
+        const readTags = db.prepare('SELECT tag FROM bookmark_tags WHERE bookmark_id = ? ORDER BY tag COLLATE NOCASE');
+        const now = new Date().toISOString();
+        for (const row of rows) {
+          updateBookmark.run(
+            category?.id ?? row.category_id,
+            status ?? row.status,
+            isStarred === undefined ? row.is_starred : (isStarred ? 1 : 0),
+            isPinned === undefined ? row.is_pinned : (isPinned ? 1 : 0),
+            now,
+            row.id,
+            req.session.userId,
+          );
+          if (changes.addTags !== undefined || changes.removeTags !== undefined) {
+            applyBulkTagChanges(db, row.id, readTags.all(row.id).map((tag) => tag.tag), addTags, removeTags);
+          }
+        }
+        return rows.length;
+      });
+      return res.json({ updated: update() });
+    } catch (error) {
+      if (error instanceof ValidationError) return sendError(res, error.code === 'BOOKMARK_NOT_FOUND' ? 404 : 422, error.code, error.message);
+      return next(error);
+    }
+  });
+
+  /** 在单个 SQLite 事务中批量删除当前用户的收藏，避免跨用户或部分删除。 */
+  app.delete('/api/bookmarks/bulk', requireAuth, (req, res, next) => {
+    try {
+      const ids = normalizeBulkBookmarkIds(req.body?.ids);
+      const remove = db.transaction(() => {
+        getUserBookmarksByIds(db, req.session.userId, ids);
+        return db.prepare(`DELETE FROM bookmarks WHERE user_id = ? AND id IN (${buildPlaceholders(ids)})`).run(req.session.userId, ...ids).changes;
+      });
+      return res.json({ deleted: remove() });
+    } catch (error) {
+      if (error instanceof ValidationError) return sendError(res, error.code === 'BOOKMARK_NOT_FOUND' ? 404 : 422, error.code, error.message);
       return next(error);
     }
   });
