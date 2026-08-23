@@ -1,11 +1,38 @@
 // 本文件负责浏览器端状态管理、API 调用和页面交互，不包含服务端信任逻辑。
 
-const state = { user: null, categories: [], bookmarks: [], selectedId: null, selected: null, searchTimer: null, exporting: false, directoryHandle: null };
+const state = { user: null, categories: [], bookmarks: [], selectedId: null, selected: null, searchTimer: null, exporting: false, directoryHandle: null, theme: 'light' };
 const $ = (selector) => document.querySelector(selector);
 const EXPORT_DB_NAME = 'page-to-markdown-export';
 const EXPORT_STORE_NAME = 'directories';
 const EXPORT_DIRECTORY_KEY_PREFIX = 'user:';
 const MAX_EXPORT_FILENAME_LENGTH = 120;
+const THEME_STORAGE_KEY = 'page-to-markdown-theme';
+
+/** 应用主题 token 并同步按钮状态，主题偏好只保存在当前浏览器。 */
+function applyTheme(theme, persist = false) {
+  const nextTheme = theme === 'dark' ? 'dark' : 'light';
+  state.theme = nextTheme;
+  document.documentElement.dataset.theme = nextTheme;
+  if (persist) {
+    try { window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme); } catch { /* 隐私模式下仍允许本次切换生效。 */ }
+  }
+  const toggle = $('#themeToggle');
+  if (toggle) {
+    const darkMode = nextTheme === 'dark';
+    const label = darkMode ? '切换到浅色主题' : '切换到深色主题';
+    toggle.setAttribute('aria-label', label);
+    toggle.setAttribute('title', label);
+  }
+  const themeColor = document.querySelector('meta[name="theme-color"]');
+  if (themeColor) themeColor.setAttribute('content', nextTheme === 'dark' ? '#111827' : '#f3f6fa');
+}
+
+/** 恢复用户上次选择的主题；无记录时明确使用浅色主题。 */
+function restoreTheme() {
+  let savedTheme = 'light';
+  try { savedTheme = window.localStorage.getItem(THEME_STORAGE_KEY) || 'light'; } catch { /* 读取失败时使用默认浅色主题。 */ }
+  applyTheme(savedTheme);
+}
 
 /**
  * 调用 JSON API，并将统一错误结构转换成可展示的异常。
@@ -783,6 +810,7 @@ function bindEvents() {
     setLoggedIn(false);
     setAuthMode('login');
   });
+  $('#themeToggle').addEventListener('click', () => applyTheme(state.theme === 'dark' ? 'light' : 'dark', true));
   $('#categoryFilter').addEventListener('change', () => loadBookmarks().catch((error) => toast(error.message, 'error')));
   $('#searchInput').addEventListener('input', () => {
     window.clearTimeout(state.searchTimer);
@@ -804,6 +832,7 @@ function bindEvents() {
 
 if (typeof document !== 'undefined') {
   document.addEventListener('DOMContentLoaded', () => {
+    restoreTheme();
     bindEvents();
     bootstrap();
   });

@@ -4,8 +4,10 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#f4f7f5">
+    <meta name="theme-color" content="#f3f6fa">
     <title>网址收藏夹</title>
+    <!-- 首屏先应用已保存主题，避免深色用户看到短暂的浅色闪烁。 -->
+    <script>try { if (localStorage.getItem('page-to-markdown-theme') === 'dark') document.documentElement.dataset.theme = 'dark'; } catch { /* 使用默认浅色主题。 */ }</script>
     <link rel="stylesheet" href="/styles.css">
     <script src="/app.js" defer></script>
   </head>
@@ -19,12 +21,18 @@
         </span>
         <span>网址收藏夹</span>
       </a>
-      <div id="userActions" class="user-actions" hidden>
-        <span id="userAvatar" class="user-avatar" aria-hidden="true"></span>
-        <span id="currentUser" class="current-user"></span>
-        <button id="logoutButton" class="icon-button" type="button" aria-label="退出登录" title="退出登录">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 17l5-5-5-5M15 12H3M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/>
+      <div class="header-actions">
+        <button id="themeToggle" class="icon-button theme-toggle" type="button" aria-label="切换到深色主题" title="切换到深色主题">
+          <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42"/></svg>
+          <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5 8.5 8.5 0 1 0 20.5 14.5Z"/></svg>
         </button>
+        <div id="userActions" class="user-actions" hidden>
+          <span id="userAvatar" class="user-avatar" aria-hidden="true"></span>
+          <span id="currentUser" class="current-user"></span>
+          <button id="logoutButton" class="icon-button" type="button" aria-label="退出登录" title="退出登录">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 17l5-5-5-5M15 12H3M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/>
+          </button>
+        </div>
       </div>
     </header>
 
