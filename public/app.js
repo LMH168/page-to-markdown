@@ -136,7 +136,11 @@ function getTagSuggestions(kind) {
     if (tag && !values.includes(tag.toLowerCase()) && !suggestions.some((item) => item.toLowerCase() === tag.toLowerCase())) suggestions.push(tag);
   };
   for (const item of state.tags.slice(0, 8)) add(item.tag);
-  const source = kind === 'detail' && state.selected ? state.selected : null;
+  const source = kind === 'detail' && state.selected
+    ? state.selected
+    : kind === 'new'
+      ? { url: $('#bookmarkForm input[name="url"]')?.value || '', title: '' }
+      : null;
   if (source) {
     try { add(new URL(source.url).hostname.replace(/^www\./i, '')); } catch { /* URL 已在服务端校验，异常时忽略建议。 */ }
     for (const word of String(source.title || '').match(/[\p{L}\p{N}][\p{L}\p{N}_-]{2,}/gu) || []) add(word);
@@ -984,6 +988,7 @@ function bindEvents() {
   $('#detailTitle').addEventListener('input', markDetailDirty);
   $('#detailCategory').addEventListener('change', markDetailDirty);
   $('#newTagsInput').addEventListener('keydown', (event) => handleTagInput('new', event));
+  $('#bookmarkForm input[name="url"]').addEventListener('input', () => renderTagSuggestions('new'));
   $('#detailTags').addEventListener('keydown', (event) => handleTagInput('detail', event));
   $('#detailTags').addEventListener('input', markDetailDirty);
   $('#detailMarkdown').addEventListener('input', updateLocalPreview);
