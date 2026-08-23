@@ -141,10 +141,25 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
 .bookmark-form { display: grid; grid-template-columns: minmax(300px, 2.2fr) minmax(140px, .8fr) minmax(180px, 1fr) auto; align-items: end; gap: 10px; }
 .bookmark-submit { min-width: 142px; }
 
+/* 标签编辑器允许胶囊换行，输入框始终保留键盘焦点和可见焦点环。 */
+.tag-editor { min-height: 42px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); background: var(--surface); transition: border-color .16s ease, box-shadow .16s ease; }
+.tag-editor:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 28%, transparent); }
+.tag-editor input { flex: 1 1 100px; min-width: 90px; height: 28px; border: 0; padding: 0 2px; background: transparent; box-shadow: none; }
+.tag-editor input:focus-visible { outline: 0; }
+.tag-list { display: contents; }
+.tag-chip { min-height: 28px; display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 0 5px 0 9px; border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line)); border-radius: 999px; background: var(--accent-soft); color: var(--accent-ink); font-size: 12px; font-weight: 700; }
+.tag-chip-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag-chip-remove { width: 22px; height: 22px; display: inline-grid; place-items: center; border: 0; border-radius: 50%; background: transparent; color: currentColor; }
+.tag-chip-remove:hover { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.tag-chip-remove svg { width: 14px; height: 14px; }
+.tag-suggestions { min-height: 24px; display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+.tag-suggestion { min-height: 26px; border: 1px dashed var(--line-strong); border-radius: 999px; padding: 0 9px; background: transparent; color: var(--muted); font-size: 11px; }
+.tag-suggestion:hover { border-color: var(--accent); color: var(--accent-ink); background: var(--accent-soft); }
+
 /* 桌面端锁定工作区高度，让列表、编辑器与阅读区独立滚动。 */
 .workspace { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 304px minmax(0, 1fr); overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface); box-shadow: var(--shadow-sm); }
 .sidebar { min-height: 0; display: flex; flex-direction: column; overflow: hidden; border-right: 1px solid var(--line); background: var(--surface-subtle); }
-.toolbar { flex: 0 0 auto; display: grid; grid-template-columns: minmax(0, 1fr) 112px; gap: 8px; padding: 16px; border-bottom: 1px solid var(--line); background: var(--surface-subtle); }
+.toolbar { flex: 0 0 auto; display: grid; grid-template-columns: minmax(0, 1fr) 112px 112px; gap: 8px; padding: 16px; border-bottom: 1px solid var(--line); background: var(--surface-subtle); }
 .sidebar-heading { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; padding: 14px 14px 8px; }
 .count-badge { min-width: 28px; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-ink); font-size: 12px; font-weight: 750; text-align: center; }
 .bookmark-list { flex: 1 1 auto; min-height: 120px; display: grid; align-content: start; gap: 4px; overflow-y: auto; padding: 0 8px 12px; scrollbar-gutter: stable; }
@@ -288,6 +303,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
 @media (max-width: 460px) {
   .bookmark-form { grid-template-columns: 1fr; }
   .bookmark-form .url-field, .bookmark-submit { grid-column: auto; }
+  .toolbar { grid-template-columns: 1fr; }
   .detail-actions .button-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
   .detail-actions .button { width: 40px; padding: 0; }
   .detail-meta { grid-template-columns: 1fr; }

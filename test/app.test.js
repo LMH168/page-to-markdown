@@ -9,6 +9,7 @@ const test = require('node:test');
 const session = require('express-session');
 const { createApp } = require('../src/app');
 const { FetchError, assertPublicUrl, extractMarkdown, fetchAndExtract, normalizeUrl } = require('../src/fetcher');
+const { classifyBookmark } = require('../src/categorizer');
 
 test('抓取运行时优先使用 IPv4 DNS 结果', () => {
   assert.equal(dns.getDefaultResultOrder(), 'ipv4first');
@@ -176,6 +177,50 @@ test('网址规范化、正文提取和内网地址拦截', async () => {
   const extracted = extractMarkdown('<html><head><title>测试标题</title></head><body><article><h1>正文标题</h1><p>正文内容</p></article></body></html>', normalized.url);
   assert.match(extracted.markdown, /正文内容/);
   await assert.rejects(() => assertPublicUrl('http://127.0.0.1/'), (error) => error.code === 'PRIVATE_IP');
+});
+
+test('预置分类、规则匹配、标签接口和主动重新分类', async (t) => {
+  const service = await startTestServer();
+  t.after(() => service.close());
+  const userA = createClient(service.baseUrl);
+  const userB = createClient(service.baseUrl);
+  let result = await userA.request('/api/auth/register', { method: 'POST', body: JSON.stringify({ username: '分类用户', password: 'password-1', inviteCode: 'test-invite' }) });
+  assert.equal(result.response.status, 201);
+  const categories = (await userA.request('/api/categories')).body.categories;
+  assert.deepEqual(categories.map((item) => item.name).sort(), ['AI / 机器学习', '学习教程', '产品设计', '技术开发', '新闻资讯', '未分类', '工具资源', '工作效率', '娱乐生活', '财经商业', '阅读文章'].sort());
+  const defaultCategory = categories.find((item) => item.presetKey === 'uncategorized');
+  const developmentCategory = categories.find((item) => item.presetKey === 'development');
+  assert.ok(defaultCategory && developmentCategory);
+
+  result = await userA.request('/api/bookmarks', { method: 'POST', body: JSON.stringify({ url: 'https://github.com/example/repository', categoryId: defaultCategory.id, tags: ['Node', ' node ', '教程'] }) });
+  assert.equal(result.response.status, 201);
+  assert.equal(result.body.bookmark.categoryId, developmentCategory.id);
+  assert.equal(result.body.classification.matched, true);
+  assert.deepEqual(result.body.bookmark.tags.sort(), ['Node', '教程'].sort());
+
+  const custom = (await userA.request('/api/categories', { method: 'POST', body: JSON.stringify({ name: '手动收藏' }) })).body.category;
+  result = await userA.request('/api/bookmarks', { method: 'POST', body: JSON.stringify({ url: 'https://openai.com/research', categoryId: custom.id, tags: ['AI'] }) });
+  assert.equal(result.body.bookmark.categoryName, '手动收藏');
+  const manuallyCategorizedBookmarkId = result.body.bookmark.id;
+  result = await userA.request('/api/tags');
+  assert.equal(result.body.tags.find((tag) => tag.tag === 'AI').count, 1);
+
+  result = await userA.request(`/api/bookmarks/${manuallyCategorizedBookmarkId}/recategorize`, { method: 'POST' });
+  assert.equal(result.response.status, 200);
+  assert.equal(result.body.bookmark.categoryName, 'AI / 机器学习');
+
+  result = await userB.request('/api/auth/register', { method: 'POST', body: JSON.stringify({ username: '分类用户二', password: 'password-2', inviteCode: 'test-invite' }) });
+  assert.equal(result.response.status, 201);
+  result = await userB.request('/api/tags');
+  assert.deepEqual(result.body.tags, []);
+
+  const classifierResult = classifyBookmark({
+    url: 'https://example.com/sdk',
+    title: 'Node.js 教程',
+    markdown: '',
+    categories: categories.map((category) => ({ ...category, preset_key: category.presetKey })),
+  });
+  assert.equal(classifierResult.ruleKey, 'development');
 });
 
 test('首屏为空时可抓取同源脚本声明的动态章节', async () => {
