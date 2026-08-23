@@ -8,9 +8,10 @@ const path = require('node:path');
 const test = require('node:test');
 const session = require('express-session');
 const { createApp } = require('../src/app');
-const { createDatabase } = require('../src/db');
+const { createDatabase, isFts5Available, rebuildBookmarkSearchIndex } = require('../src/db');
 const { FetchError, assertPublicUrl, extractMarkdown, fetchAndExtract, normalizeUrl } = require('../src/fetcher');
 const { classifyBookmark } = require('../src/categorizer');
+const { SearchQueryError, parseSearchQuery, buildFtsQuery } = require('../src/search');
 const { buildBulkExportFilename, buildBulkExportMarkdown } = require('../public/app');
 
 test('抓取运行时优先使用 IPv4 DNS 结果', () => {
@@ -35,11 +36,12 @@ function createClient(baseUrl) {
 }
 
 /** 启动临时测试服务，避免测试写入开发数据库。 */
-async function startTestServer() {
+async function startTestServer(options = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'page-to-markdown-'));
   const app = createApp({
     dbPath: path.join(directory, 'app.sqlite'),
     sessionDbPath: path.join(directory, 'sessions.sqlite'),
+    dbOptions: options.dbOptions,
     inviteCode: 'test-invite',
     sessionSecret: 'test-session-secret',
     sessionStore: new session.MemoryStore(),
@@ -355,7 +357,15 @@ test('旧数据库启动时可以幂等迁移阅读状态字段和索引', () =>
   assert.deepEqual(bookmark, { status: 'unread', is_starred: 0, is_pinned: 0 });
   const indexes = migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_bookmarks_user_status', 'idx_bookmarks_user_pinned', 'idx_bookmarks_user_starred') ORDER BY name").all();
   assert.deepEqual(indexes.map((index) => index.name), ['idx_bookmarks_user_pinned', 'idx_bookmarks_user_starred', 'idx_bookmarks_user_status']);
+  if (isFts5Available(migrated)) {
+    assert.equal(migrated.prepare('SELECT COUNT(*) AS count FROM bookmark_search WHERE bookmark_id = 1').get().count, 1);
+    rebuildBookmarkSearchIndex(migrated);
+    assert.equal(migrated.prepare('SELECT COUNT(*) AS count FROM bookmark_search WHERE bookmark_id = 1').get().count, 1);
+  }
   migrated.close();
+  const reopened = createDatabase(filename);
+  if (isFts5Available(reopened)) assert.equal(reopened.prepare('SELECT COUNT(*) AS count FROM bookmark_search WHERE bookmark_id = 1').get().count, 1);
+  reopened.close();
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
@@ -484,4 +494,117 @@ test('首屏为空时可抓取同源脚本声明的动态章节', async () => {
   assert.equal(result.title, '动态教程');
   assert.match(result.markdown, /第一章正文内容/);
   assert.match(result.markdown, /第二章正文内容/);
+});
+
+test('结构化搜索解析器支持引号值并拒绝非法条件', () => {
+  const parsed = parseSearchQuery('tag:AI category:"AI / 机器学习" status:unread is:starred 中文正文');
+  assert.deepEqual(parsed.tags, ['AI']);
+  assert.deepEqual(parsed.categories, ['AI / 机器学习']);
+  assert.deepEqual(parsed.statuses, ['unread']);
+  assert.equal(parsed.isStarred, 1);
+  assert.deepEqual(parsed.textTokens, ['中文正文']);
+  assert.equal(buildFtsQuery(['AI', 'guide']), '"AI" AND "guide"');
+  assert.deepEqual(parseSearchQuery('unknown:value').textTokens, ['unknown:value']);
+  assert.throws(() => parseSearchQuery('status:invalid'), (error) => error instanceof SearchQueryError && error.code === 'INVALID_SEARCH_STATUS');
+  assert.throws(() => parseSearchQuery('is:invalid'), (error) => error instanceof SearchQueryError && error.code === 'INVALID_SEARCH_IS');
+  assert.throws(() => parseSearchQuery('category:"未闭合'), (error) => error instanceof SearchQueryError);
+});
+
+test('全文索引、结构化搜索和索引同步保持用户隔离', async (t) => {
+  const service = await startTestServer();
+  let serviceClosed = false;
+  t.after(() => (serviceClosed ? undefined : service.close()));
+  const userA = createClient(service.baseUrl);
+  const userB = createClient(service.baseUrl);
+  let result = await userA.request('/api/auth/register', { method: 'POST', body: JSON.stringify({ username: '搜索用户一', password: 'password-1', inviteCode: 'test-invite' }) });
+  assert.equal(result.response.status, 201);
+  const categories = (await userA.request('/api/categories')).body.categories;
+  const fallback = categories.find((category) => category.presetKey === 'uncategorized');
+  const aiCategory = categories.find((category) => category.presetKey === 'ai');
+  const readingCategory = categories.find((category) => category.presetKey === 'reading');
+
+  result = await userA.request('/api/bookmarks', { method: 'POST', body: JSON.stringify({ url: 'https://example.com/search-one', categoryId: fallback.id, tags: ['AI', 'Node'] }) });
+  assert.equal(result.response.status, 201);
+  const firstId = result.body.bookmark.id;
+  result = await userA.request(`/api/bookmarks/${firstId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ title: 'unknown:value 中文索引标题', markdown: '# 中文索引正文\n\nFTS guide content', categoryId: aiCategory.id, status: 'read', isStarred: true, isPinned: true, tags: ['AI', 'Node'] }),
+  });
+  assert.equal(result.response.status, 200);
+
+  result = await userA.request('/api/bookmarks', { method: 'POST', body: JSON.stringify({ url: 'https://example.com/search-two', categoryId: readingCategory.id, tags: ['教程'] }) });
+  assert.equal(result.response.status, 201);
+  const secondId = result.body.bookmark.id;
+  result = await userA.request(`/api/bookmarks/${secondId}`, { method: 'PATCH', body: JSON.stringify({ title: '另一篇文章', markdown: '普通正文', categoryId: readingCategory.id, status: 'unread', tags: ['教程'] }) });
+  assert.equal(result.response.status, 200);
+
+  const search = async (query) => (await userA.request(`/api/bookmarks?q=${encodeURIComponent(query)}`)).body.bookmarks.map((bookmark) => bookmark.id);
+  assert.deepEqual(await search('tag:AI'), [firstId]);
+  assert.deepEqual(await search('category:"AI / 机器学习"'), [firstId]);
+  assert.deepEqual(await search('status:read'), [firstId]);
+  assert.deepEqual(await search('is:starred'), [firstId]);
+  assert.deepEqual(await search('is:pinned'), [firstId]);
+  assert.deepEqual(await search('中文索引'), [firstId]);
+  assert.deepEqual(await search('unknown:value'), [firstId]);
+  assert.deepEqual(await search('tag:AI is:starred 中文索引'), [firstId]);
+
+  result = await userA.request('/api/bookmarks?q=status:invalid');
+  assert.equal(result.response.status, 422);
+  assert.equal(result.body.error.code, 'INVALID_SEARCH_STATUS');
+  result = await userA.request('/api/bookmarks?q=is:invalid');
+  assert.equal(result.response.status, 422);
+  assert.equal(result.body.error.code, 'INVALID_SEARCH_IS');
+  result = await userA.request('/api/bookmarks?q=category:%22未闭合');
+  assert.equal(result.response.status, 422);
+  result = await userA.request('/api/bookmarks?category=not-a-number');
+  assert.equal(result.response.status, 422);
+  result = await userA.request('/api/bookmarks?category=999999');
+  assert.equal(result.response.status, 422);
+  result = await userA.request('/api/bookmarks?q=category:%22不存在分类%22');
+  assert.equal(result.response.status, 422);
+
+  result = await userB.request('/api/auth/register', { method: 'POST', body: JSON.stringify({ username: '搜索用户二', password: 'password-2', inviteCode: 'test-invite' }) });
+  assert.equal(result.response.status, 201);
+  result = await userB.request('/api/bookmarks?q=中文索引');
+  assert.deepEqual(result.body.bookmarks, []);
+
+  const userId = service.app.locals.db.prepare('SELECT id FROM users WHERE username = ?').get('搜索用户一').id;
+  const now = new Date().toISOString();
+  const insert = service.app.locals.db.prepare(`
+    INSERT INTO bookmarks (user_id, category_id, url, normalized_url, title, markdown, fetch_status, fetch_error, fetched_at, status, is_starred, is_pinned, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'success', '', ?, 'unread', 0, 0, ?, ?)
+  `);
+  for (let index = 0; index < 120; index += 1) {
+    const url = `https://example.com/search-limit-${index}`;
+    insert.run(userId, fallback.id, url, url, '批量搜索目标', '批量搜索正文', now, now, now);
+  }
+  rebuildBookmarkSearchIndex(service.app.locals.db);
+  result = await userA.request('/api/bookmarks?q=批量搜索目标');
+  assert.equal(result.body.bookmarks.length, 100);
+
+  result = await userA.request(`/api/bookmarks/${firstId}`, { method: 'PATCH', body: JSON.stringify({ title: '后续索引标题', markdown: '后续正文', categoryId: aiCategory.id, tags: ['更新'] }) });
+  assert.equal(result.response.status, 200);
+  assert.deepEqual(await search('后续索引标题'), [firstId]);
+  result = await userA.request(`/api/bookmarks/${firstId}`, { method: 'DELETE' });
+  assert.equal(result.response.status, 204);
+  assert.deepEqual(await search('后续索引标题'), []);
+
+  const indexCount = service.app.locals.db.prepare('SELECT COUNT(*) AS count FROM bookmark_search').get().count;
+  if (isFts5Available(service.app.locals.db)) assert.equal(indexCount, 121);
+});
+
+test('FTS5 不可用时应用仍可通过 LIKE 搜索', async (t) => {
+  const service = await startTestServer({ dbOptions: { disableFts5: true } });
+  t.after(() => service.close());
+  const client = createClient(service.baseUrl);
+  let result = await client.request('/api/auth/register', { method: 'POST', body: JSON.stringify({ username: '回退搜索用户', password: 'password-1', inviteCode: 'test-invite' }) });
+  assert.equal(result.response.status, 201);
+  const fallback = (await client.request('/api/categories')).body.categories.find((category) => category.presetKey === 'uncategorized');
+  result = await client.request('/api/bookmarks', { method: 'POST', body: JSON.stringify({ url: 'https://example.com/like-fallback', categoryId: fallback.id }) });
+  const bookmarkId = result.body.bookmark.id;
+  result = await client.request(`/api/bookmarks/${bookmarkId}`, { method: 'PATCH', body: JSON.stringify({ title: '中文 LIKE 兜底标题', markdown: '正文', categoryId: fallback.id }) });
+  assert.equal(result.response.status, 200);
+  assert.equal(isFts5Available(service.app.locals.db), false);
+  result = await client.request('/api/bookmarks?q=中文%20LIKE');
+  assert.deepEqual(result.body.bookmarks.map((bookmark) => bookmark.id), [bookmarkId]);
 });
