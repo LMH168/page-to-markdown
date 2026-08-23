@@ -8,6 +8,7 @@ const path = require('node:path');
 const test = require('node:test');
 const session = require('express-session');
 const { createApp } = require('../src/app');
+const { createDatabase } = require('../src/db');
 const { FetchError, assertPublicUrl, extractMarkdown, fetchAndExtract, normalizeUrl } = require('../src/fetcher');
 const { classifyBookmark } = require('../src/categorizer');
 
@@ -221,6 +222,140 @@ test('预置分类、规则匹配、标签接口和主动重新分类', async (t
     categories: categories.map((category) => ({ ...category, preset_key: category.presetKey })),
   });
   assert.equal(classifierResult.ruleKey, 'development');
+});
+
+test('阅读状态、星标和置顶支持筛选、权限隔离与持久化', async (t) => {
+  const service = await startTestServer();
+  let serviceClosed = false;
+  t.after(() => (serviceClosed ? undefined : service.close()));
+  const userA = createClient(service.baseUrl);
+  const userB = createClient(service.baseUrl);
+
+  let result = await userA.request('/api/auth/register', { method: 'POST', body: JSON.stringify({ username: '状态用户一', password: 'password-1', inviteCode: 'test-invite' }) });
+  assert.equal(result.response.status, 201);
+  const defaultCategory = (await userA.request('/api/categories')).body.categories.find((category) => category.presetKey === 'uncategorized');
+
+  result = await userA.request('/api/bookmarks', { method: 'POST', body: JSON.stringify({ url: 'https://example.com/first', categoryId: defaultCategory.id }) });
+  assert.equal(result.response.status, 201);
+  const firstId = result.body.bookmark.id;
+  assert.equal(result.body.bookmark.status, 'unread');
+  assert.equal(result.body.bookmark.isStarred, false);
+  assert.equal(result.body.bookmark.isPinned, false);
+
+  result = await userA.request('/api/bookmarks', { method: 'POST', body: JSON.stringify({ url: 'https://example.com/second', categoryId: defaultCategory.id }) });
+  assert.equal(result.response.status, 201);
+  const secondId = result.body.bookmark.id;
+
+  result = await userA.request(`/api/bookmarks/${firstId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ status: 'read', isStarred: true, isPinned: true }),
+  });
+  assert.equal(result.response.status, 200);
+  assert.equal(result.body.bookmark.status, 'read');
+  assert.equal(result.body.bookmark.isStarred, true);
+  assert.equal(result.body.bookmark.isPinned, true);
+
+  result = await userA.request(`/api/bookmarks/${secondId}`, { method: 'PATCH', body: JSON.stringify({ status: 'reading' }) });
+  assert.equal(result.response.status, 200);
+  result = await userA.request(`/api/bookmarks/${secondId}`, { method: 'PATCH', body: JSON.stringify({ status: 'archived' }) });
+  assert.equal(result.response.status, 200);
+  assert.equal(result.body.bookmark.status, 'archived');
+
+  result = await userA.request('/api/bookmarks');
+  assert.deepEqual(result.body.bookmarks.map((bookmark) => bookmark.id), [firstId, secondId]);
+  result = await userA.request('/api/bookmarks?status=read');
+  assert.deepEqual(result.body.bookmarks.map((bookmark) => bookmark.id), [firstId]);
+  result = await userA.request('/api/bookmarks?status=archived');
+  assert.deepEqual(result.body.bookmarks.map((bookmark) => bookmark.id), [secondId]);
+  result = await userA.request('/api/bookmarks?starred=true');
+  assert.deepEqual(result.body.bookmarks.map((bookmark) => bookmark.id), [firstId]);
+  result = await userA.request('/api/bookmarks?pinned=true');
+  assert.deepEqual(result.body.bookmarks.map((bookmark) => bookmark.id), [firstId]);
+
+  result = await userA.request('/api/bookmarks?status=invalid');
+  assert.equal(result.response.status, 422);
+  assert.equal(result.body.error.code, 'INVALID_BOOKMARK_STATUS');
+  result = await userA.request(`/api/bookmarks/${firstId}`, { method: 'PATCH', body: JSON.stringify({ isStarred: 'true' }) });
+  assert.equal(result.response.status, 422);
+  assert.equal(result.body.error.code, 'INVALID_BOOKMARK_FLAG');
+
+  result = await userB.request('/api/auth/register', { method: 'POST', body: JSON.stringify({ username: '状态用户二', password: 'password-2', inviteCode: 'test-invite' }) });
+  assert.equal(result.response.status, 201);
+  result = await userB.request(`/api/bookmarks/${firstId}`, { method: 'PATCH', body: JSON.stringify({ status: 'archived', isPinned: false }) });
+  assert.equal(result.response.status, 404);
+
+  const directory = service.directory;
+  await service.close(false);
+  serviceClosed = true;
+  const reopened = await startTestServerWithDirectory(directory);
+  t.after(() => reopened.close());
+  const restoredClient = createClient(reopened.baseUrl);
+  result = await restoredClient.request('/api/auth/login', { method: 'POST', body: JSON.stringify({ username: '状态用户一', password: 'password-1' }) });
+  assert.equal(result.response.status, 200);
+  result = await restoredClient.request(`/api/bookmarks/${firstId}`);
+  assert.equal(result.body.bookmark.status, 'read');
+  assert.equal(result.body.bookmark.isStarred, true);
+  assert.equal(result.body.bookmark.isPinned, true);
+});
+
+test('旧数据库启动时可以幂等迁移阅读状态字段和索引', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'page-to-markdown-migration-'));
+  const filename = path.join(directory, 'old.sqlite');
+  const oldDb = new (require('better-sqlite3'))(filename);
+  oldDb.exec(`
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY,
+      username TEXT NOT NULL,
+      username_key TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE categories (
+      id INTEGER PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(user_id, name)
+    );
+    CREATE TABLE bookmarks (
+      id INTEGER PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      category_id INTEGER NOT NULL,
+      url TEXT NOT NULL,
+      normalized_url TEXT NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      markdown TEXT NOT NULL DEFAULT '',
+      fetch_status TEXT NOT NULL DEFAULT 'pending',
+      fetch_error TEXT NOT NULL DEFAULT '',
+      fetched_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(user_id, normalized_url)
+    );
+    CREATE TABLE bookmark_tags (
+      bookmark_id INTEGER NOT NULL,
+      tag TEXT NOT NULL,
+      PRIMARY KEY(bookmark_id, tag)
+    );
+    INSERT INTO users (id, username, username_key, password_hash, created_at, updated_at) VALUES (1, '旧用户', '旧用户', 'hash', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+    INSERT INTO categories (id, user_id, name, created_at, updated_at) VALUES (1, 1, '未分类', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+    INSERT INTO bookmarks (id, user_id, category_id, url, normalized_url, title, markdown, fetch_status, fetch_error, fetched_at, created_at, updated_at) VALUES (1, 1, 1, 'https://example.com', 'https://example.com', '旧收藏', '# 旧正文', 'success', '', NULL, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+  `);
+  oldDb.close();
+
+  const migrated = createDatabase(filename);
+  const columns = migrated.prepare('PRAGMA table_info(bookmarks)').all().map((column) => column.name);
+  assert.ok(columns.includes('status'));
+  assert.ok(columns.includes('is_starred'));
+  assert.ok(columns.includes('is_pinned'));
+  const bookmark = migrated.prepare('SELECT status, is_starred, is_pinned FROM bookmarks WHERE id = 1').get();
+  assert.deepEqual(bookmark, { status: 'unread', is_starred: 0, is_pinned: 0 });
+  const indexes = migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_bookmarks_user_status', 'idx_bookmarks_user_pinned', 'idx_bookmarks_user_starred') ORDER BY name").all();
+  assert.deepEqual(indexes.map((index) => index.name), ['idx_bookmarks_user_pinned', 'idx_bookmarks_user_starred', 'idx_bookmarks_user_status']);
+  migrated.close();
+  fs.rmSync(directory, { recursive: true, force: true });
 });
 
 test('首屏为空时可抓取同源脚本声明的动态章节', async () => {

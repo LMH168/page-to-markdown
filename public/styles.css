@@ -160,22 +160,38 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
 /* 桌面端锁定工作区高度，让列表、编辑器与阅读区独立滚动。 */
 .workspace { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 304px minmax(0, 1fr); overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface); box-shadow: var(--shadow-sm); }
 .sidebar { min-height: 0; display: flex; flex-direction: column; overflow: hidden; border-right: 1px solid var(--line); background: var(--surface-subtle); }
-.toolbar { flex: 0 0 auto; display: grid; grid-template-columns: minmax(0, 1fr) 112px 112px; gap: 8px; padding: 16px; border-bottom: 1px solid var(--line); background: var(--surface-subtle); }
+.toolbar { flex: 0 0 auto; display: grid; grid-template-columns: minmax(0, 1fr) 112px; gap: 8px; padding: 16px; border-bottom: 1px solid var(--line); background: var(--surface-subtle); }
 .sidebar-heading { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; padding: 14px 14px 8px; }
 .count-badge { min-width: 28px; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-ink); font-size: 12px; font-weight: 750; text-align: center; }
 .bookmark-list { flex: 1 1 auto; min-height: 120px; display: grid; align-content: start; gap: 4px; overflow-y: auto; padding: 0 8px 12px; scrollbar-gutter: stable; }
+.bookmark-item-row { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: stretch; gap: 4px; }
 .bookmark-item { position: relative; width: 100%; display: grid; gap: 6px; padding: 12px 12px 12px 16px; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--text); text-align: left; transition: background-color .16s ease, border-color .16s ease; }
 .bookmark-item:hover { background: var(--surface-hover); }
 .bookmark-item.is-selected { border-color: color-mix(in srgb, var(--accent) 28%, var(--line)); background: var(--accent-soft); }
 .bookmark-item.is-selected::before { position: absolute; inset: 7px auto 7px 5px; width: 3px; border-radius: 4px; background: var(--accent); content: ""; }
 .bookmark-item strong { overflow: hidden; color: var(--text-strong); font-size: 14px; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
 .bookmark-item-meta { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.bookmark-category, .bookmark-status { display: inline-flex; align-items: center; min-width: 0; font-size: 11px; font-weight: 700; white-space: nowrap; }
+.bookmark-category, .bookmark-reading-status, .bookmark-status { display: inline-flex; align-items: center; min-width: 0; font-size: 11px; font-weight: 700; white-space: nowrap; }
 .bookmark-category { max-width: 130px; overflow: hidden; color: var(--muted); text-overflow: ellipsis; }
+.bookmark-reading-status { color: var(--accent-ink); }
+.bookmark-reading-status::before { content: ""; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: currentColor; }
+.bookmark-reading-status.is-unread { color: var(--accent); }
+.bookmark-reading-status.is-reading { color: var(--warning); }
+.bookmark-reading-status.is-read { color: var(--success); }
+.bookmark-reading-status.is-archived { color: var(--muted); }
 .bookmark-status { gap: 5px; color: var(--success); }
 .bookmark-status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .bookmark-status.is-failed { color: var(--warning); }
 .bookmark-url { overflow: hidden; color: var(--muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.bookmark-item-actions { display: flex; align-items: center; gap: 2px; padding-right: 2px; }
+.bookmark-status-select { width: 88px; height: 34px; padding: 0 5px; border-color: transparent; background: transparent; color: var(--muted); font-size: 11px; }
+.bookmark-status-select:hover { border-color: var(--line-strong); background: var(--surface); }
+.flag-icon-button { width: 36px; height: 36px; display: inline-grid; place-items: center; border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--muted); transition: background-color .16s ease, border-color .16s ease, color .16s ease; }
+.flag-icon-button:hover:not(:disabled) { border-color: var(--line-strong); background: var(--surface-hover); color: var(--text); }
+.flag-icon-button.is-active { border-color: color-mix(in srgb, var(--accent) 30%, var(--line)); background: var(--accent-soft); color: var(--accent-ink); }
+.flag-icon-button svg { width: 17px; height: 17px; }
+.flag-icon-star.is-active svg { fill: currentColor; }
+.flag-icon-pin.is-active svg { fill: currentColor; }
 .list-empty { margin: 8px; padding: 26px 14px; border: 1px dashed var(--line-strong); border-radius: var(--radius-sm); color: var(--muted); font-size: 13px; line-height: 1.65; text-align: center; }
 
 .sidebar-settings { flex: 0 0 auto; max-height: 42%; overflow-y: auto; border-top: 1px solid var(--line); background: var(--surface-subtle); }
@@ -214,8 +230,14 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
 .status-line::before { content: ""; width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: currentColor; }
 .status-line[data-type="failed"] { color: var(--warning); }
 .status-line[data-type="dirty"] { color: var(--accent); }
-.detail-meta { flex: 0 0 auto; display: grid; grid-template-columns: minmax(160px, 220px) minmax(220px, 1fr); align-items: start; gap: 12px; padding: 12px 28px 18px; }
+.detail-meta { flex: 0 0 auto; display: grid; grid-template-columns: minmax(150px, 180px) minmax(180px, 220px) minmax(220px, 1fr) auto; align-items: start; gap: 12px; padding: 12px 28px 18px; }
 .detail-meta > label { align-content: start; }
+.detail-flags { min-height: 42px; display: flex; align-items: end; gap: 6px; padding-bottom: 0; }
+.flag-button { min-height: 36px; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); padding: 0 10px; background: var(--surface); color: var(--muted); font-size: 12px; font-weight: 700; transition: background-color .16s ease, border-color .16s ease, color .16s ease; }
+.flag-button:hover:not(:disabled) { border-color: var(--accent); background: var(--surface-hover); color: var(--text); }
+.flag-button.is-active { border-color: color-mix(in srgb, var(--accent) 42%, var(--line)); background: var(--accent-soft); color: var(--accent-ink); }
+.flag-button.is-active svg { fill: currentColor; }
+.flag-button svg { width: 16px; height: 16px; }
 .pane-tabs { display: none; }
 .editor-grid { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(0, .92fr) minmax(0, 1.08fr); gap: 16px; padding: 0 28px; }
 .editor-column, .reading-column { min-width: 0; min-height: 0; display: flex; flex-direction: column; color: var(--muted); font-size: 12px; font-weight: 700; }
@@ -291,6 +313,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
   .detail-actions .button-label { position: static; width: auto; height: auto; overflow: visible; clip: auto; }
   .status-line { padding: 8px 14px 0; }
   .detail-meta { grid-template-columns: 1fr 1.35fr; padding: 10px 14px 12px; }
+  .detail-flags { grid-column: 1 / -1; align-items: center; }
   .pane-tabs { flex: 0 0 auto; display: grid; grid-template-columns: 1fr 1fr; margin: 0 14px 10px; padding: 3px; border-radius: var(--radius-sm); background: var(--surface-hover); }
   .pane-tab { min-height: 38px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); font-size: 13px; font-weight: 720; }
   .pane-tab.is-active { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
@@ -311,6 +334,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
   .detail-actions .button-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
   .detail-actions .button { width: 40px; padding: 0; }
   .detail-meta { grid-template-columns: 1fr; }
+  .detail-flags { grid-column: auto; }
   .detail-footer { align-items: flex-end; }
   .dialog-actions { display: grid; }
 }
