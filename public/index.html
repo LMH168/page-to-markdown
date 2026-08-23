@@ -4,97 +4,209 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f4f7f5">
     <title>网址收藏夹</title>
     <link rel="stylesheet" href="/styles.css">
     <script src="/app.js" defer></script>
   </head>
   <body>
+    <a class="skip-link" href="#mainContent">跳到主要内容</a>
+
     <header class="topbar">
-      <div class="brand">网址收藏夹</div>
+      <a class="brand" href="/" aria-label="网址收藏夹首页">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1Z"/></svg>
+        </span>
+        <span>网址收藏夹</span>
+      </a>
       <div id="userActions" class="user-actions" hidden>
-        <span id="currentUser"></span>
-        <button id="logoutButton" class="button button-quiet" type="button">退出</button>
+        <span id="userAvatar" class="user-avatar" aria-hidden="true"></span>
+        <span id="currentUser" class="current-user"></span>
+        <button id="logoutButton" class="icon-button" type="button" aria-label="退出登录" title="退出登录">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 17l5-5-5-5M15 12H3M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/>
+        </button>
       </div>
     </header>
 
-    <main class="page-shell">
-      <section id="authView" class="auth-panel">
-        <div class="auth-tabs" role="tablist" aria-label="账号操作">
-          <button id="loginTab" class="tab is-active" type="button">登录</button>
-          <button id="registerTab" class="tab" type="button">注册</button>
+    <main id="mainContent" class="page-shell">
+      <!-- 登录和注册使用独立视图状态，避免两个表单同时抢占注意力。 -->
+      <section id="authView" class="auth-view" aria-labelledby="authHeading">
+        <div class="auth-panel">
+          <div class="auth-brand">
+            <span class="auth-brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1Z"/></svg>
+            </span>
+          </div>
+
+          <form id="loginForm" class="form-stack auth-form">
+            <div class="auth-heading">
+              <p class="eyebrow">欢迎回来</p>
+              <h1 id="authHeading">登录收藏夹</h1>
+            </div>
+            <label>用户名<input name="username" autocomplete="username" minlength="3" maxlength="32" required></label>
+            <label>密码<input name="password" type="password" autocomplete="current-password" minlength="8" maxlength="128" required></label>
+            <button class="button button-primary button-wide" type="submit">
+              <span class="button-label">登录</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+            </button>
+            <p class="auth-switch">还没有账号？<button id="registerTab" class="link-button" type="button" aria-controls="registerForm">创建账号</button></p>
+          </form>
+
+          <form id="registerForm" class="form-stack auth-form" hidden>
+            <div class="auth-heading">
+              <p class="eyebrow">创建账号</p>
+              <h1>开始建立收藏</h1>
+            </div>
+            <label>用户名<input name="username" autocomplete="username" minlength="3" maxlength="32" required></label>
+            <label>密码<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+            <label>确认密码<input name="confirmPassword" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+            <label>邀请码<input name="inviteCode" autocomplete="off" required></label>
+            <button class="button button-primary button-wide" type="submit">
+              <span class="button-label">注册并登录</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+            </button>
+            <p class="auth-switch">已有账号？<button id="loginTab" class="link-button" type="button" aria-controls="loginForm">返回登录</button></p>
+          </form>
         </div>
-        <form id="loginForm" class="form-stack">
-          <label>用户名<input name="username" autocomplete="username" required></label>
-          <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
-          <button class="button button-primary" type="submit">登录</button>
-        </form>
-        <form id="registerForm" class="form-stack" hidden>
-          <label>用户名<input name="username" autocomplete="username" required></label>
-          <label>密码<input name="password" type="password" autocomplete="new-password" required></label>
-          <label>确认密码<input name="confirmPassword" type="password" autocomplete="new-password" required></label>
-          <label>邀请码<input name="inviteCode" autocomplete="off" required></label>
-          <button class="button button-primary" type="submit">注册并登录</button>
-        </form>
       </section>
 
-      <section id="appView" hidden>
+      <section id="appView" class="app-view" hidden>
         <div class="create-row">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">快速收藏</p>
+              <h1>收藏新网址</h1>
+            </div>
+          </div>
           <form id="bookmarkForm" class="bookmark-form">
-            <label class="url-field">网址<input name="url" type="url" placeholder="https://example.com/article" required></label>
+            <label class="url-field">网址
+              <span class="input-with-icon">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                <input name="url" type="url" placeholder="https://example.com/article" required>
+              </span>
+            </label>
             <label>分类<select id="newBookmarkCategory" name="categoryId"></select></label>
             <label>标签<input name="tags" placeholder="开发, 教程"></label>
-            <button class="button button-primary" type="submit">收藏网址</button>
+            <button class="button button-primary bookmark-submit" type="submit">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+              <span class="button-label">收藏并提取</span>
+            </button>
           </form>
         </div>
 
         <div class="workspace">
-          <aside class="sidebar">
+          <aside class="sidebar" aria-label="收藏导航">
             <div class="toolbar">
-              <label class="search-field">搜索<input id="searchInput" type="search" placeholder="标题、网址、正文或标签"></label>
+              <label class="search-field">搜索
+                <span class="input-with-icon">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+                  <input id="searchInput" type="search" placeholder="搜索收藏">
+                </span>
+              </label>
               <label>分类<select id="categoryFilter"><option value="">全部分类</option></select></label>
             </div>
+
             <div class="sidebar-heading">
-              <h2>我的收藏</h2><span id="bookmarkCount" class="muted"></span>
+              <h2>收藏</h2>
+              <span id="bookmarkCount" class="count-badge" aria-live="polite"></span>
             </div>
             <div id="bookmarkList" class="bookmark-list" aria-live="polite"></div>
-            <div class="category-manager">
-              <h2>分类管理</h2>
-              <form id="categoryForm" class="inline-form"><input name="name" placeholder="新分类" required><button class="button button-small" type="submit">添加</button></form>
-              <div id="categoryList" class="category-list"></div>
+
+            <div class="sidebar-settings">
+              <details class="sidebar-section">
+                <summary>
+                  <span>分类管理</span>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+                </summary>
+                <form id="categoryForm" class="inline-form">
+                  <label class="visually-hidden" for="newCategoryName">新分类名称</label>
+                  <input id="newCategoryName" name="name" placeholder="新分类" required>
+                  <button class="button button-secondary button-small" type="submit">添加</button>
+                </form>
+                <div id="categoryList" class="category-list"></div>
+              </details>
+
+              <details class="sidebar-section">
+                <summary>
+                  <span>账号设置</span>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+                </summary>
+                <form id="passwordForm" class="password-form">
+                  <label>当前密码<input name="currentPassword" type="password" autocomplete="current-password" required></label>
+                  <label>新密码<input name="newPassword" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
+                  <button class="button button-secondary" type="submit"><span class="button-label">更新密码</span></button>
+                </form>
+              </details>
             </div>
-            <form id="passwordForm" class="password-form">
-              <h2>修改密码</h2>
-              <input name="currentPassword" type="password" placeholder="当前密码" required>
-              <input name="newPassword" type="password" placeholder="新密码（至少 8 位）" required>
-              <button class="button button-quiet" type="submit">更新密码</button>
-            </form>
           </aside>
 
           <section class="detail-panel" aria-live="polite">
-            <div id="emptyDetail" class="empty-state">选择一条收藏查看内容</div>
+            <div id="emptyDetail" class="empty-state">
+              <span class="empty-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1Z"/></svg>
+              </span>
+              <h2>尚未选择收藏</h2>
+            </div>
+
             <article id="bookmarkDetail" hidden>
+              <button id="backToListButton" class="mobile-back" type="button">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                返回收藏
+              </button>
+
               <div class="detail-header">
-                <div>
+                <div class="detail-title-group">
+                  <label class="visually-hidden" for="detailTitle">收藏标题</label>
                   <input id="detailTitle" class="title-input" aria-label="收藏标题">
-                  <a id="detailUrl" class="source-link" target="_blank" rel="noreferrer"></a>
+                  <a id="detailUrl" class="source-link" target="_blank" rel="noreferrer"><span class="source-link-text"></span></a>
                 </div>
                 <div class="detail-actions">
-                  <button id="exportDirectoryButton" class="button button-quiet" type="button">导出目录</button>
-                  <button id="exportButton" class="button button-primary" type="button">导出 MD</button>
-                  <button id="refetchButton" class="button button-quiet" type="button">重新抓取</button>
-                  <button id="deleteButton" class="button button-danger" type="button">删除</button>
+                  <button id="exportDirectoryButton" class="button button-secondary" type="button">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h6l2 2h10v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/><path d="M3 7V5a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2"/></svg>
+                    <span class="button-label">导出目录</span>
+                  </button>
+                  <button id="exportButton" class="button button-secondary" type="button">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>
+                    <span class="button-label">导出 MD</span>
+                  </button>
+                  <button id="refetchButton" class="button button-secondary" type="button">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.34 5.66M20 4v7h-7"/></svg>
+                    <span class="button-label">重新抓取</span>
+                  </button>
+                  <button id="deleteButton" class="icon-button icon-button-danger" type="button" aria-label="删除收藏" title="删除收藏">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 15H6L5 6M10 11v6M14 11v6"/></svg>
+                  </button>
                 </div>
               </div>
+
               <div id="detailStatus" class="status-line"></div>
               <div class="detail-meta">
                 <label>分类<select id="detailCategory"></select></label>
-                <label>标签<input id="detailTags" placeholder="用逗号分隔"></label>
+                <label class="tags-field">标签<input id="detailTags" placeholder="用逗号分隔"></label>
               </div>
-              <div class="editor-grid">
-                <label class="editor-label">Markdown 编辑<textarea id="detailMarkdown" spellcheck="false"></textarea></label>
-                <div class="reading-column"><div class="editor-label">阅读预览</div><div id="detailReading" class="reading-content"></div></div>
+
+              <div class="pane-tabs" role="tablist" aria-label="正文视图">
+                <button id="mobileEditorTab" class="pane-tab is-active" type="button" role="tab" aria-selected="true" aria-controls="editorPane">Markdown</button>
+                <button id="mobilePreviewTab" class="pane-tab" type="button" role="tab" aria-selected="false" aria-controls="previewPane">阅读预览</button>
               </div>
-              <div class="detail-footer"><span id="detailUpdated" class="muted"></span><button id="saveButton" class="button button-primary" type="button">保存修改</button></div>
+
+              <div id="editorGrid" class="editor-grid" data-pane="editor">
+                <label id="editorPane" class="editor-column">Markdown
+                  <textarea id="detailMarkdown" spellcheck="false"></textarea>
+                </label>
+                <section id="previewPane" class="reading-column" aria-label="阅读预览">
+                  <div class="column-label">阅读预览</div>
+                  <div id="detailReading" class="reading-content"></div>
+                </section>
+              </div>
+
+              <div class="detail-footer">
+                <span id="detailUpdated" class="muted"></span>
+                <button id="saveButton" class="button button-primary" type="button">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg>
+                  <span class="button-label">保存修改</span>
+                </button>
+              </div>
             </article>
           </section>
         </div>
@@ -104,10 +216,10 @@
     <!-- 导出流程使用原生 dialog，确保用户明确选择保存、覆盖和降级行为。 -->
     <dialog id="unsavedExportDialog" class="export-dialog">
       <h2>存在未保存修改</h2>
-      <p>当前详情页有尚未保存的修改，请选择导出方式。</p>
+      <p>当前内容尚未保存，请选择本次导出的内容。</p>
       <div class="dialog-actions">
         <button class="button button-primary" type="button" data-dialog-value="save">保存并导出</button>
-        <button class="button button-quiet" type="button" data-dialog-value="current">仅导出当前内容</button>
+        <button class="button button-secondary" type="button" data-dialog-value="current">仅导出当前内容</button>
         <button class="button button-quiet" type="button" data-dialog-value="cancel">取消</button>
       </div>
     </dialog>
@@ -117,17 +229,17 @@
       <p id="fileConflictMessage">目标目录中已经存在同名文件。</p>
       <div class="dialog-actions">
         <button class="button button-primary" type="button" data-dialog-value="overwrite">覆盖</button>
-        <button class="button button-quiet" type="button" data-dialog-value="rename">自动重命名</button>
+        <button class="button button-secondary" type="button" data-dialog-value="rename">自动重命名</button>
         <button class="button button-quiet" type="button" data-dialog-value="cancel">取消</button>
       </div>
     </dialog>
 
     <dialog id="directoryPermissionDialog" class="export-dialog">
       <h2>无法写入导出目录</h2>
-      <p>目录授权已失效或当前浏览器不支持直接写入，请选择后续操作。</p>
+      <p>目录授权已失效或当前浏览器不支持直接写入。</p>
       <div class="dialog-actions">
         <button class="button button-primary" type="button" data-dialog-value="choose">重新选择目录</button>
-        <button class="button button-quiet" type="button" data-dialog-value="download">普通下载</button>
+        <button class="button button-secondary" type="button" data-dialog-value="download">普通下载</button>
         <button class="button button-quiet" type="button" data-dialog-value="cancel">取消</button>
       </div>
     </dialog>

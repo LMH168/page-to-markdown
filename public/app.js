@@ -34,6 +34,42 @@ function toast(message, type = 'info') {
   toast.timer = window.setTimeout(() => element.classList.remove('is-visible'), 3500);
 }
 
+/** 统一切换按钮加载态，避免异步操作期间用户重复提交。 */
+function setButtonBusy(button, busy, busyLabel = '处理中') {
+  if (!button) return;
+  const label = button.querySelector('.button-label');
+  if (!button.dataset.idleLabel) button.dataset.idleLabel = label?.textContent || button.textContent.trim();
+  button.disabled = busy;
+  button.setAttribute('aria-busy', String(busy));
+  if (label) label.textContent = busy ? busyLabel : button.dataset.idleLabel;
+}
+
+/** 切换详情页在移动端展示的编辑器或阅读预览。 */
+function setDetailPane(pane) {
+  const grid = $('#editorGrid');
+  if (!grid) return;
+  const preview = pane === 'preview';
+  grid.dataset.pane = preview ? 'preview' : 'editor';
+  $('#mobileEditorTab')?.classList.toggle('is-active', !preview);
+  $('#mobilePreviewTab')?.classList.toggle('is-active', preview);
+  $('#mobileEditorTab')?.setAttribute('aria-selected', String(!preview));
+  $('#mobilePreviewTab')?.setAttribute('aria-selected', String(preview));
+}
+
+/** 标记详情表单已被修改，让保存前的状态在视觉上保持可见。 */
+function markDetailDirty() {
+  if (!state.selected) return;
+  $('#detailStatus').textContent = '有未保存修改';
+  $('#detailStatus').dataset.type = 'dirty';
+}
+
+/** 返回当前用户的收藏列表，移动端详情页使用单独的返回入口。 */
+function showBookmarkList() {
+  $('#appView').classList.remove('is-detail-open');
+  $('#emptyDetail').hidden = false;
+  $('#bookmarkDetail').hidden = true;
+}
+
 /** 创建带有稳定错误码的导出异常，供目录权限和取消操作分支判断。 */
 function exportError(code, message) {
   const error = new Error(message);
@@ -318,8 +354,8 @@ async function exportMarkdown() {
   state.exporting = true;
   const exportButton = $('#exportButton');
   const directoryButton = $('#exportDirectoryButton');
-  exportButton.disabled = true;
-  directoryButton.disabled = true;
+  setButtonBusy(exportButton, true, '正在导出');
+  setButtonBusy(directoryButton, true, '处理中');
   try {
     let draft = readExportDraft();
     if (hasUnsavedExportChanges(draft)) {
@@ -363,8 +399,8 @@ async function exportMarkdown() {
     if (error.code !== 'EXPORT_CANCELLED') toast(error.message || '导出失败', 'error');
   } finally {
     state.exporting = false;
-    exportButton.disabled = false;
-    directoryButton.disabled = false;
+    setButtonBusy(exportButton, false);
+    setButtonBusy(directoryButton, false);
   }
 }
 
@@ -385,6 +421,8 @@ function setLoggedIn(loggedIn) {
   $('#userActions').hidden = !loggedIn;
   if (!loggedIn) {
     $('#currentUser').textContent = '';
+    $('#userAvatar').textContent = '';
+    $('#appView').classList.remove('is-detail-open');
     state.directoryHandle = null;
     state.selected = null;
     state.selectedId = null;
@@ -396,8 +434,10 @@ function setAuthMode(mode) {
   const isLogin = mode === 'login';
   $('#loginForm').hidden = !isLogin;
   $('#registerForm').hidden = isLogin;
-  $('#loginTab').classList.toggle('is-active', isLogin);
-  $('#registerTab').classList.toggle('is-active', !isLogin);
+  $('#loginTab').setAttribute('aria-expanded', String(!isLogin));
+  $('#registerTab').setAttribute('aria-expanded', String(isLogin));
+  const firstInput = (isLogin ? $('#loginForm') : $('#registerForm')).querySelector('input');
+  firstInput?.focus();
 }
 
 /** 将分类数据同步到新增、筛选和详情三个选择框。 */
@@ -473,13 +513,22 @@ function renderBookmarkList() {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = `bookmark-item${state.selectedId === bookmark.id ? ' is-selected' : ''}`;
+    button.setAttribute('aria-label', `打开收藏：${bookmark.title || bookmark.url}`);
     button.addEventListener('click', () => selectBookmark(bookmark.id));
     const title = document.createElement('strong');
     title.textContent = bookmark.title || bookmark.url;
     const meta = document.createElement('span');
-    meta.textContent = `${bookmark.categoryName} · ${bookmark.fetchStatus === 'failed' ? '提取失败' : '已保存'}`;
+    meta.className = 'bookmark-item-meta';
+    const category = document.createElement('span');
+    category.className = 'bookmark-category';
+    category.textContent = bookmark.categoryName;
+    const status = document.createElement('span');
+    status.className = `bookmark-status${bookmark.fetchStatus === 'failed' ? ' is-failed' : ''}`;
+    status.textContent = bookmark.fetchStatus === 'failed' ? '提取失败' : '已保存';
+    meta.append(category, status);
     const url = document.createElement('small');
-    url.textContent = bookmark.url;
+    url.className = 'bookmark-url';
+    try { url.textContent = new URL(bookmark.url).hostname; } catch { url.textContent = bookmark.url; }
     button.append(title, meta, url);
     list.append(button);
   }
@@ -491,6 +540,7 @@ async function selectBookmark(id) {
     const payload = await api(`/api/bookmarks/${id}`);
     state.selectedId = id;
     state.selected = payload.bookmark;
+    $('#appView').classList.add('is-detail-open');
     $('#emptyDetail').hidden = true;
     $('#bookmarkDetail').hidden = false;
     $('#detailTitle').value = state.selected.title;
@@ -507,6 +557,7 @@ async function selectBookmark(id) {
         ? `正文已保存；阅读预览仅显示前 ${state.selected.renderedPreviewLimit.toLocaleString()} 个字符`
         : '正文已保存';
     $('#detailStatus').dataset.type = state.selected.fetchStatus;
+    setDetailPane('preview');
     renderBookmarkList();
   } catch (error) {
     toast(error.message, 'error');
@@ -515,8 +566,7 @@ async function selectBookmark(id) {
 
 /** 重新加载详情阅读预览，确保手动编辑后预览同步。 */
 function updateLocalPreview() {
-  if (!state.selected) return;
-  $('#detailReading').textContent = '保存后生成安全阅读预览';
+  markDetailDirty();
 }
 
 /** 创建收藏，抓取失败时服务端仍会返回可编辑的收藏记录。 */
@@ -526,7 +576,7 @@ async function createBookmark(event) {
   const form = new FormData(formElement);
   const tags = String(form.get('tags') || '').split(',').map((tag) => tag.trim()).filter(Boolean);
   const button = formElement.querySelector('button[type="submit"]');
-  button.disabled = true;
+  setButtonBusy(button, true, '正在提取');
   try {
     const payload = await api('/api/bookmarks', { method: 'POST', body: JSON.stringify({ url: form.get('url'), categoryId: Number(form.get('categoryId')), tags }) });
     formElement.reset();
@@ -537,13 +587,15 @@ async function createBookmark(event) {
     if (error.code === 'DUPLICATE_URL' && error.existingId) await selectBookmark(error.existingId);
     toast(error.message, 'error');
   } finally {
-    button.disabled = false;
+    setButtonBusy(button, false);
   }
 }
 
 /** 保存标题、Markdown、分类和标签编辑。 */
 async function saveBookmark(options = {}) {
   if (!state.selectedId) return;
+  const button = $('#saveButton');
+  setButtonBusy(button, true, '正在保存');
   try {
     const payload = await api(`/api/bookmarks/${state.selectedId}`, {
       method: 'PATCH',
@@ -552,6 +604,12 @@ async function saveBookmark(options = {}) {
     state.selected = payload.bookmark;
     $('#detailReading').innerHTML = state.selected.renderedHtml;
     $('#detailUpdated').textContent = `更新于 ${new Date(state.selected.updatedAt).toLocaleString()}`;
+    $('#detailStatus').textContent = state.selected.fetchStatus === 'failed'
+      ? `抓取失败：${state.selected.fetchError}`
+      : state.selected.renderedTruncated
+        ? `正文已保存；阅读预览仅显示前 ${state.selected.renderedPreviewLimit.toLocaleString()} 个字符`
+        : '正文已保存';
+    $('#detailStatus').dataset.type = state.selected.fetchStatus;
     if (options.announce !== false) toast('修改已保存', 'success');
     await loadBookmarks().catch((error) => {
       if (options.announce !== false) toast(`保存成功，但列表刷新失败：${error.message}`, 'warning');
@@ -560,6 +618,8 @@ async function saveBookmark(options = {}) {
   } catch (error) {
     if (options.announce !== false) toast(error.message, 'error');
     return null;
+  } finally {
+    setButtonBusy(button, false);
   }
 }
 
@@ -567,7 +627,7 @@ async function saveBookmark(options = {}) {
 async function refetchBookmark() {
   if (!state.selectedId) return;
   const button = $('#refetchButton');
-  button.disabled = true;
+  setButtonBusy(button, true, '正在抓取');
   try {
     const payload = await api(`/api/bookmarks/${state.selectedId}/refetch`, { method: 'POST' });
     state.selected = payload.bookmark;
@@ -577,7 +637,7 @@ async function refetchBookmark() {
   } catch (error) {
     toast(error.message, 'error');
   } finally {
-    button.disabled = false;
+    setButtonBusy(button, false);
   }
 }
 
@@ -588,8 +648,7 @@ async function deleteBookmark() {
     await api(`/api/bookmarks/${state.selectedId}`, { method: 'DELETE' });
     state.selectedId = null;
     state.selected = null;
-    $('#bookmarkDetail').hidden = true;
-    $('#emptyDetail').hidden = false;
+    showBookmarkList();
     await loadBookmarks();
     toast('收藏已删除', 'success');
   } catch (error) {
@@ -644,12 +703,16 @@ async function deleteCategory(category) {
 /** 登录并进入收藏工作区。 */
 async function login(event) {
   event.preventDefault();
+  const button = event.currentTarget.querySelector('button[type="submit"]');
+  setButtonBusy(button, true, '正在登录');
   const form = new FormData(event.currentTarget);
   try {
     const payload = await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ username: form.get('username'), password: form.get('password') }) });
     await enterApp(payload.user);
   } catch (error) {
     toast(error.message, 'error');
+  } finally {
+    setButtonBusy(button, false);
   }
 }
 
@@ -658,11 +721,15 @@ async function register(event) {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
   if (form.get('password') !== form.get('confirmPassword')) return toast('两次输入的密码不一致', 'error');
+  const button = event.currentTarget.querySelector('button[type="submit"]');
+  setButtonBusy(button, true, '正在创建');
   try {
     const payload = await api('/api/auth/register', { method: 'POST', body: JSON.stringify({ username: form.get('username'), password: form.get('password'), inviteCode: form.get('inviteCode') }) });
     await enterApp(payload.user);
   } catch (error) {
     toast(error.message, 'error');
+  } finally {
+    setButtonBusy(button, false);
   }
 }
 
@@ -670,6 +737,7 @@ async function register(event) {
 async function enterApp(user) {
   state.user = user;
   $('#currentUser').textContent = user.username;
+  $('#userAvatar').textContent = String(user.username || '?').trim().slice(0, 1).toUpperCase();
   setLoggedIn(true);
   await loadCategories();
   await loadBookmarks();
@@ -697,12 +765,16 @@ function bindEvents() {
     event.preventDefault();
     const formElement = event.currentTarget;
     const form = new FormData(formElement);
+    const button = formElement.querySelector('button[type="submit"]');
+    setButtonBusy(button, true, '正在更新');
     try {
       await api('/api/auth/password', { method: 'PATCH', body: JSON.stringify({ currentPassword: form.get('currentPassword'), newPassword: form.get('newPassword') }) });
       formElement.reset();
       toast('密码已更新', 'success');
     } catch (error) {
       toast(error.message, 'error');
+    } finally {
+      setButtonBusy(button, false);
     }
   });
   $('#logoutButton').addEventListener('click', async () => {
@@ -721,6 +793,12 @@ function bindEvents() {
   $('#exportDirectoryButton').addEventListener('click', selectExportDirectory);
   $('#refetchButton').addEventListener('click', refetchBookmark);
   $('#deleteButton').addEventListener('click', deleteBookmark);
+  $('#backToListButton').addEventListener('click', showBookmarkList);
+  $('#mobileEditorTab').addEventListener('click', () => setDetailPane('editor'));
+  $('#mobilePreviewTab').addEventListener('click', () => setDetailPane('preview'));
+  $('#detailTitle').addEventListener('input', markDetailDirty);
+  $('#detailCategory').addEventListener('change', markDetailDirty);
+  $('#detailTags').addEventListener('input', markDetailDirty);
   $('#detailMarkdown').addEventListener('input', updateLocalPreview);
 }
 
