@@ -117,26 +117,80 @@
                   <input id="searchInput" type="search" placeholder="搜索收藏">
                 </span>
               </label>
-              <label>分类<select id="categoryFilter"><option value="">全部分类</option></select></label>
-              <label>标签<select id="tagFilter"><option value="">全部标签</option></select></label>
-              <label>状态<select id="statusFilter">
-                <option value="">全部状态</option>
-                <option value="unread">未读</option>
-                <option value="reading">阅读中</option>
-                <option value="read">已读</option>
-                <option value="archived">已归档</option>
-              </select></label>
-              <label>重点<select id="bookmarkFocusFilter">
-                <option value="">全部收藏</option>
-                <option value="starred">仅星标</option>
-                <option value="pinned">仅置顶</option>
-              </select></label>
+              <details class="filter-section">
+                <summary>
+                  <span>筛选</span>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+                </summary>
+                <div class="filter-grid">
+                  <label>分类<select id="categoryFilter"><option value="">全部分类</option></select></label>
+                  <label>标签<select id="tagFilter"><option value="">全部标签</option></select></label>
+                  <label>状态<select id="statusFilter">
+                    <option value="">全部状态</option>
+                    <option value="unread">未读</option>
+                    <option value="reading">阅读中</option>
+                    <option value="read">已读</option>
+                    <option value="archived">已归档</option>
+                  </select></label>
+                  <label>重点<select id="bookmarkFocusFilter">
+                    <option value="">全部收藏</option>
+                    <option value="starred">仅星标</option>
+                    <option value="pinned">仅置顶</option>
+                  </select></label>
+                </div>
+              </details>
             </div>
 
             <div class="sidebar-heading">
               <h2>收藏</h2>
               <span id="bookmarkCount" class="count-badge" aria-live="polite"></span>
             </div>
+            <section id="bulkToolbar" class="bulk-toolbar" aria-label="批量操作" hidden>
+              <div class="bulk-toolbar-head">
+                <label class="bulk-select-all">
+                  <input id="selectAllBookmarks" type="checkbox">
+                  <span>当前结果</span>
+                </label>
+                <span id="selectedCount" class="bulk-count" aria-live="polite">0 条已选</span>
+                <button id="clearSelectionButton" class="icon-button" type="button" aria-label="清除选择" title="清除选择">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"/></svg>
+                </button>
+              </div>
+              <div class="bulk-actions">
+                <label>状态<select id="bulkStatus">
+                  <option value="">修改状态</option>
+                  <option value="unread">设为未读</option>
+                  <option value="reading">设为阅读中</option>
+                  <option value="read">设为已读</option>
+                  <option value="archived">设为已归档</option>
+                </select></label>
+                <label>分类<select id="bulkCategory"><option value="">修改分类</option></select></label>
+                <button id="bulkAddTagButton" class="bulk-action-button" type="button" aria-label="批量添加标签" title="批量添加标签">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h6M15 4h5v5M20 4l-9 9"/></svg>
+                  <span>添加标签</span>
+                </button>
+                <button id="bulkRemoveTagButton" class="bulk-action-button" type="button" aria-label="批量移除标签" title="批量移除标签">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h6M15 4h5v5M20 4l-9 9M14 14l-4 4"/></svg>
+                  <span>移除标签</span>
+                </button>
+                <button id="bulkStarButton" class="bulk-action-button" type="button" aria-label="批量标记星标" title="批量标记星标">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.78 5.63 6.22.9-4.5 4.39 1.06 6.2L12 17.2l-5.56 2.92 1.06-6.2 4.5-4.39L12 3Z"/></svg>
+                  <span>标记星标</span>
+                </button>
+                <button id="bulkPinButton" class="bulk-action-button" type="button" aria-label="批量设为置顶" title="批量设为置顶">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 4 6 6-2 2-2-2-3 3 3 3-2 2-3-3-5 5-1-1 5-5-3-3 2-2 3 3 3-3-2-2 2-2Z"/></svg>
+                  <span>设为置顶</span>
+                </button>
+                <button id="bulkExportButton" class="bulk-action-button" type="button" aria-label="导出合并 Markdown" title="导出合并 Markdown">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>
+                  <span>导出合并 MD</span>
+                </button>
+                <button id="bulkDeleteButton" class="bulk-action-button bulk-action-danger" type="button" aria-label="删除所选收藏" title="删除所选收藏">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 15H6L5 6"/></svg>
+                  <span>删除所选</span>
+                </button>
+              </div>
+            </section>
             <div id="bookmarkList" class="bookmark-list" aria-live="polite"></div>
 
             <div class="sidebar-settings">
@@ -295,6 +349,18 @@
         <button class="button button-secondary" type="button" data-dialog-value="download">普通下载</button>
         <button class="button button-quiet" type="button" data-dialog-value="cancel">取消</button>
       </div>
+    </dialog>
+
+    <dialog id="bulkTagDialog" class="export-dialog">
+      <form id="bulkTagForm" method="dialog">
+        <h2 id="bulkTagDialogTitle">批量添加标签</h2>
+        <p>多个标签请用逗号分隔，最多处理当前已选收藏。</p>
+        <label for="bulkTagInput">标签<input id="bulkTagInput" autocomplete="off" placeholder="例如：待读, 重点" required></label>
+        <div class="dialog-actions">
+          <button id="bulkTagCancelButton" class="button button-quiet" type="button">取消</button>
+          <button class="button button-primary" type="submit"><span class="button-label">确认</span></button>
+        </div>
+      </form>
     </dialog>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>

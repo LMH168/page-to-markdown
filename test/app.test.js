@@ -11,6 +11,7 @@ const { createApp } = require('../src/app');
 const { createDatabase } = require('../src/db');
 const { FetchError, assertPublicUrl, extractMarkdown, fetchAndExtract, normalizeUrl } = require('../src/fetcher');
 const { classifyBookmark } = require('../src/categorizer');
+const { buildBulkExportFilename, buildBulkExportMarkdown } = require('../public/app');
 
 test('抓取运行时优先使用 IPv4 DNS 结果', () => {
   assert.equal(dns.getDefaultResultOrder(), 'ipv4first');
@@ -356,6 +357,113 @@ test('旧数据库启动时可以幂等迁移阅读状态字段和索引', () =>
   assert.deepEqual(indexes.map((index) => index.name), ['idx_bookmarks_user_pinned', 'idx_bookmarks_user_starred', 'idx_bookmarks_user_status']);
   migrated.close();
   fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test('批量收藏支持事务更新、权限隔离、上限校验和级联删除', async (t) => {
+  const service = await startTestServer();
+  t.after(() => service.close());
+  const userA = createClient(service.baseUrl);
+  const userB = createClient(service.baseUrl);
+  let result = await userA.request('/api/auth/register', { method: 'POST', body: JSON.stringify({ username: '批量用户一', password: 'password-1', inviteCode: 'test-invite' }) });
+  assert.equal(result.response.status, 201);
+  result = await userB.request('/api/auth/register', { method: 'POST', body: JSON.stringify({ username: '批量用户二', password: 'password-2', inviteCode: 'test-invite' }) });
+  assert.equal(result.response.status, 201);
+  const categories = (await userA.request('/api/categories')).body.categories;
+  const fallbackCategory = categories.find((category) => category.presetKey === 'uncategorized');
+  const targetCategory = categories.find((category) => category.presetKey === 'tools');
+  const otherFallbackCategory = (await userB.request('/api/categories')).body.categories.find((category) => category.presetKey === 'uncategorized');
+
+  const createBookmark = async (client, url, tags = [], categoryId = fallbackCategory.id) => {
+    const response = await client.request('/api/bookmarks', { method: 'POST', body: JSON.stringify({ url, tags, categoryId }) });
+    assert.equal(response.response.status, 201);
+    return response.body.bookmark.id;
+  };
+  const firstId = await createBookmark(userA, 'https://example.com/bulk-first', ['旧标签']);
+  const secondId = await createBookmark(userA, 'https://example.com/bulk-second', ['保留']);
+  const otherUserId = await createBookmark(userB, 'https://example.com/other-user', [], otherFallbackCategory.id);
+
+  result = await userA.request('/api/bookmarks/bulk', {
+    method: 'PATCH',
+    body: JSON.stringify({
+      ids: [firstId, secondId],
+      changes: { status: 'reading', isStarred: true, isPinned: true, categoryId: targetCategory.id, addTags: ['重点', '重点'], removeTags: ['旧标签'] },
+    }),
+  });
+  assert.equal(result.response.status, 200);
+  assert.equal(result.body.updated, 2);
+  result = await userA.request(`/api/bookmarks/${firstId}`);
+  assert.equal(result.body.bookmark.status, 'reading');
+  assert.equal(result.body.bookmark.isStarred, true);
+  assert.equal(result.body.bookmark.isPinned, true);
+  assert.equal(result.body.bookmark.categoryId, targetCategory.id);
+  assert.deepEqual(result.body.bookmark.tags, ['重点']);
+  result = await userA.request(`/api/bookmarks/${secondId}`);
+  assert.deepEqual(result.body.bookmark.tags.sort(), ['保留', '重点'].sort());
+
+  result = await userA.request('/api/bookmarks/bulk', {
+    method: 'PATCH',
+    body: JSON.stringify({ ids: [firstId, otherUserId], changes: { status: 'archived' } }),
+  });
+  assert.equal(result.response.status, 404);
+  result = await userA.request(`/api/bookmarks/${firstId}`);
+  assert.equal(result.body.bookmark.status, 'reading');
+  result = await userB.request(`/api/bookmarks/${otherUserId}`);
+  assert.equal(result.body.bookmark.status, 'unread');
+
+  for (const invalidIds of [[], [firstId, firstId], Array.from({ length: 101 }, (_, index) => index + 1)]) {
+    result = await userA.request('/api/bookmarks/bulk', { method: 'PATCH', body: JSON.stringify({ ids: invalidIds, changes: { status: 'read' } }) });
+    assert.equal(result.response.status, 422);
+    assert.equal(result.body.error.code, 'INVALID_BULK_IDS');
+  }
+
+  // 直接建立 100 条测试数据，验证接口上限是可用容量而不是只验证拒绝路径。
+  const userId = service.app.locals.db.prepare('SELECT id FROM users WHERE username = ?').get('批量用户一').id;
+  const now = new Date().toISOString();
+  const insert = service.app.locals.db.prepare(`
+    INSERT INTO bookmarks (user_id, category_id, url, normalized_url, title, markdown, fetch_status, fetch_error, fetched_at, status, is_starred, is_pinned, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, '', 'success', '', ?, 'unread', 0, 0, ?, ?)
+  `);
+  const hundredIds = [];
+  for (let index = 0; index < 100; index += 1) {
+    const url = `https://example.com/bulk-limit-${index}`;
+    hundredIds.push(Number(insert.run(userId, fallbackCategory.id, url, url, `批量 ${index}`, now, now, now).lastInsertRowid));
+  }
+  result = await userA.request('/api/bookmarks/bulk', { method: 'PATCH', body: JSON.stringify({ ids: hundredIds, changes: { status: 'read' } }) });
+  assert.equal(result.response.status, 200);
+  assert.equal(result.body.updated, 100);
+  const changedCount = service.app.locals.db.prepare(`SELECT COUNT(*) AS count FROM bookmarks WHERE user_id = ? AND id IN (${hundredIds.map(() => '?').join(',')}) AND status = 'read'`).get(userId, ...hundredIds).count;
+  assert.equal(changedCount, 100);
+
+  // 第二条收藏已有 20 个标签；批量更新其中一条失败时，第一条也必须回滚。
+  const twentyTagsId = await createBookmark(userA, 'https://example.com/bulk-rollback', Array.from({ length: 20 }, (_, index) => `标签${index}`));
+  result = await userA.request('/api/bookmarks/bulk', { method: 'PATCH', body: JSON.stringify({ ids: [firstId, twentyTagsId], changes: { status: 'archived', addTags: ['超限标签'] } }) });
+  assert.equal(result.response.status, 422);
+  result = await userA.request(`/api/bookmarks/${firstId}`);
+  assert.equal(result.body.bookmark.status, 'reading');
+  result = await userA.request(`/api/bookmarks/${twentyTagsId}`);
+  assert.equal(result.body.bookmark.status, 'unread');
+  assert.equal(result.body.bookmark.tags.length, 20);
+
+  result = await userA.request('/api/bookmarks/bulk', { method: 'DELETE', body: JSON.stringify({ ids: [firstId, secondId] }) });
+  assert.equal(result.response.status, 200);
+  assert.equal(result.body.deleted, 2);
+  result = await userA.request(`/api/bookmarks/${firstId}`);
+  assert.equal(result.response.status, 404);
+  result = await userA.request('/api/tags?q=重点');
+  assert.deepEqual(result.body.tags, []);
+});
+
+test('批量 Markdown 导出保留每篇 Frontmatter 和稳定文件名', () => {
+  const markdown = buildBulkExportMarkdown([
+    { title: '第一篇', url: 'https://example.com/one', categoryName: '技术开发', tags: ['AI'], fetchedAt: '2026-08-23T00:00:00.000Z', markdown: '# 正文一' },
+    { title: '第二篇', url: 'https://example.com/two', categoryName: '阅读文章', tags: [], fetchedAt: '', markdown: '正文二\n' },
+  ]);
+  assert.equal((markdown.match(/^---$/gm) || []).length, 5);
+  assert.match(markdown, /title: "第一篇"/);
+  assert.match(markdown, /url: "https:\/\/example\.com\/two"/);
+  assert.match(markdown, /# 正文一/);
+  assert.match(markdown, /正文二/);
+  assert.equal(buildBulkExportFilename(new Date('2026-08-23T12:00:00.000Z')), 'page-to-markdown-export-2026-08-23.md');
 });
 
 test('首屏为空时可抓取同源脚本声明的动态章节', async () => {

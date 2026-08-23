@@ -1,6 +1,6 @@
 // 本文件负责浏览器端状态管理、API 调用和页面交互，不包含服务端信任逻辑。
 
-const state = { user: null, categories: [], bookmarks: [], tags: [], tagDrafts: { new: [], detail: [] }, selectedId: null, selected: null, searchTimer: null, exporting: false, directoryHandle: null, theme: 'light' };
+const state = { user: null, categories: [], bookmarks: [], tags: [], tagDrafts: { new: [], detail: [] }, selectedId: null, selected: null, selectedBookmarkIds: new Set(), searchTimer: null, exporting: false, bulkBusy: false, bulkTagMode: null, directoryHandle: null, theme: 'light' };
 const $ = (selector) => document.querySelector(selector);
 const EXPORT_DB_NAME = 'page-to-markdown-export';
 const EXPORT_STORE_NAME = 'directories';
@@ -295,6 +295,17 @@ function buildExportFilename(title, url) {
   return `${base}.md`;
 }
 
+/** 将多条收藏按明确分隔线合并，保留每篇文章独立 Frontmatter 和完整正文。 */
+function buildBulkExportMarkdown(drafts) {
+  return drafts.map((draft) => buildExportMarkdown(draft)).join('\n\n---\n\n');
+}
+
+/** 生成批量导出的稳定文件名，使用用户本地日期避免文件名随时区漂移。 */
+function buildBulkExportFilename(date = new Date()) {
+  const localDate = new Date(date.getTime() - date.getTimezoneOffset() * 60 * 1000).toISOString().slice(0, 10);
+  return `page-to-markdown-export-${localDate}.md`;
+}
+
 /** 打开 IndexedDB 并创建目录句柄存储。 */
 function openExportDatabase() {
   if (!window.indexedDB) return Promise.reject(exportError('EXPORT_STORAGE_UNAVAILABLE', '浏览器不支持保存导出目录'));
@@ -567,6 +578,9 @@ function setLoggedIn(loggedIn) {
     state.directoryHandle = null;
     state.selected = null;
     state.selectedId = null;
+    state.selectedBookmarkIds.clear();
+    state.bulkBusy = false;
+    state.bulkTagMode = null;
     state.tags = [];
     state.tagDrafts = { new: [], detail: [] };
     setDraftTags('new', []);
@@ -588,16 +602,17 @@ function setAuthMode(mode) {
 
 /** 将分类数据同步到新增、筛选和详情三个选择框。 */
 function renderCategoryOptions() {
-  const selects = [$('#newBookmarkCategory'), $('#categoryFilter'), $('#detailCategory')];
+  const selects = [$('#newBookmarkCategory'), $('#categoryFilter'), $('#detailCategory'), $('#bulkCategory')];
   for (const select of selects) {
     if (!select) continue;
     const current = select.value;
     const includeAll = select.id === 'categoryFilter';
     select.replaceChildren();
     if (includeAll) select.append(new Option('全部分类', ''));
+    if (select.id === 'bulkCategory') select.append(new Option('修改分类', ''));
     for (const category of state.categories) select.append(new Option(category.name, category.id));
     if ([...select.options].some((option) => option.value === current)) select.value = current;
-    else if (!includeAll && select.options.length) select.value = select.options[0].value;
+    else if (!includeAll && select.id !== 'bulkCategory' && select.options.length) select.value = select.options[0].value;
   }
   const list = $('#categoryList');
   list.replaceChildren();
@@ -647,7 +662,178 @@ async function loadTags() {
 }
 
 /** 根据搜索和分类筛选条件拉取收藏列表。 */
-async function loadBookmarks() {
+/** 清除当前结果集的批量选择，筛选条件改变时避免隐藏选择造成误操作。 */
+function clearBookmarkSelection(render = true) {
+  state.selectedBookmarkIds.clear();
+  if (render) {
+    renderBookmarkList();
+    updateBulkToolbar();
+  }
+}
+
+/** 获取当前筛选结果中的选中 ID，批量操作永远不超出用户看见的列表范围。 */
+function getSelectedBookmarkIds() {
+  const visibleIds = new Set(state.bookmarks.map((bookmark) => bookmark.id));
+  return [...state.selectedBookmarkIds].filter((id) => visibleIds.has(id));
+}
+
+/** 同步批量工具栏的数量、全选状态和当前结果集语义。 */
+function updateBulkToolbar() {
+  const toolbar = $('#bulkToolbar');
+  if (!toolbar) return;
+  const visibleIds = state.bookmarks.map((bookmark) => bookmark.id);
+  const selectedIds = getSelectedBookmarkIds();
+  toolbar.hidden = selectedIds.length === 0;
+  const count = $('#selectedCount');
+  if (count) count.textContent = `${selectedIds.length} 条已选`;
+  const selectAll = $('#selectAllBookmarks');
+  if (selectAll) {
+    selectAll.checked = visibleIds.length > 0 && selectedIds.length === visibleIds.length;
+    selectAll.indeterminate = selectedIds.length > 0 && selectedIds.length < visibleIds.length;
+    selectAll.disabled = visibleIds.length === 0 || state.bulkBusy;
+  }
+  // 根据当前选择的共同状态切换“设置/取消”文案，避免批量操作只能单向设置。
+  const selectedBookmarks = state.bookmarks.filter((bookmark) => selectedIds.includes(bookmark.id));
+  const updateToggleLabel = (id, field, activeLabel, inactiveLabel) => {
+    const button = $(`#${id}`);
+    if (!button || !selectedBookmarks.length) return;
+    const active = selectedBookmarks.every((bookmark) => Boolean(bookmark[field]));
+    const label = active ? activeLabel : inactiveLabel;
+    button.querySelector('span')?.replaceChildren(label);
+    button.setAttribute('aria-label', `批量${label}`);
+    button.title = `批量${label}`;
+  };
+  updateToggleLabel('bulkStarButton', 'isStarred', '取消星标', '标记星标');
+  updateToggleLabel('bulkPinButton', 'isPinned', '取消置顶', '设为置顶');
+}
+
+/** 切换单条收藏的选择状态，并立即更新批量工具栏。 */
+function toggleBookmarkSelection(id, checked) {
+  if (checked) state.selectedBookmarkIds.add(id);
+  else state.selectedBookmarkIds.delete(id);
+  updateBulkToolbar();
+}
+
+/** 选择或取消选择当前筛选结果中的全部收藏。 */
+function toggleAllVisibleBookmarks(checked) {
+  for (const id of state.bookmarks.map((bookmark) => bookmark.id)) {
+    if (checked) state.selectedBookmarkIds.add(id);
+    else state.selectedBookmarkIds.delete(id);
+  }
+  renderBookmarkList();
+}
+
+/** 在批量请求期间锁定工具栏控件，防止连续点击造成重复事务。 */
+function setBulkBusy(busy) {
+  state.bulkBusy = busy;
+  const toolbar = $('#bulkToolbar');
+  if (!toolbar) return;
+  toolbar.setAttribute('aria-busy', String(busy));
+  toolbar.querySelectorAll('button, select, input').forEach((control) => { control.disabled = busy; });
+  if (busy) $('#selectedCount').textContent = '处理中…';
+  else updateBulkToolbar();
+}
+
+/** 执行批量字段更新并刷新当前用户的分类、标签和收藏列表。 */
+async function bulkUpdate(changes, successMessage) {
+  const ids = getSelectedBookmarkIds();
+  if (!ids.length || state.bulkBusy) return;
+  setBulkBusy(true);
+  try {
+    const payload = await api('/api/bookmarks/bulk', { method: 'PATCH', body: JSON.stringify({ ids, changes }) });
+    clearBookmarkSelection();
+    await Promise.all([loadCategories(), loadTags(), loadBookmarks()]);
+    toast(`${successMessage}（${payload.updated} 条）`, 'success');
+  } catch (error) {
+    toast(error.message, 'error');
+  } finally {
+    setBulkBusy(false);
+  }
+}
+
+/** 执行批量删除，二次确认文案明确数量和不可撤销后果。 */
+async function bulkDeleteBookmarks() {
+  const ids = getSelectedBookmarkIds();
+  if (!ids.length || state.bulkBusy) return;
+  if (!window.confirm(`确定永久删除选中的 ${ids.length} 条收藏吗？此操作不可撤销。`)) return;
+  setBulkBusy(true);
+  try {
+    const payload = await api('/api/bookmarks/bulk', { method: 'DELETE', body: JSON.stringify({ ids }) });
+    clearBookmarkSelection();
+    if (state.selectedId && ids.includes(state.selectedId)) showBookmarkList();
+    state.selected = ids.includes(state.selectedId) ? null : state.selected;
+    state.selectedId = ids.includes(state.selectedId) ? null : state.selectedId;
+    await Promise.all([loadTags(), loadBookmarks()]);
+    toast(`已删除 ${payload.deleted} 条收藏`, 'success');
+  } catch (error) {
+    toast(error.message, 'error');
+  } finally {
+    setBulkBusy(false);
+  }
+}
+
+/** 打开批量标签弹窗；标签增删共用一个可键盘操作的原生 dialog。 */
+function openBulkTagDialog(mode) {
+  const dialog = $('#bulkTagDialog');
+  const input = $('#bulkTagInput');
+  if (!dialog || !input) return;
+  state.bulkTagMode = mode;
+  $('#bulkTagDialogTitle').textContent = mode === 'add' ? '批量添加标签' : '批量移除标签';
+  input.value = '';
+  if (typeof dialog.showModal !== 'function') {
+    const value = window.prompt(mode === 'add' ? '输入要添加的标签（逗号分隔）' : '输入要移除的标签（逗号分隔）', '');
+    if (value !== null) void submitBulkTags(value);
+    return;
+  }
+  dialog.showModal();
+  input.focus();
+}
+
+/** 提交批量标签增删请求，并在空输入时保留弹窗避免静默失败。 */
+async function submitBulkTags(value = $('#bulkTagInput')?.value || '') {
+  const tags = normalizeDraftTags(value.split(','));
+  if (!tags.length) {
+    toast('至少输入一个标签', 'warning');
+    return;
+  }
+  const dialog = $('#bulkTagDialog');
+  if (dialog?.open) dialog.close();
+  const mode = state.bulkTagMode;
+  state.bulkTagMode = null;
+  await bulkUpdate(mode === 'add' ? { addTags: tags } : { removeTags: tags }, mode === 'add' ? '已添加标签' : '已移除标签');
+}
+
+/** 读取选中收藏的完整正文并合并为一次浏览器下载，避免连续触发多个文件。 */
+async function exportSelectedMarkdown() {
+  const ids = getSelectedBookmarkIds();
+  if (!ids.length || state.bulkBusy) return;
+  setBulkBusy(true);
+  try {
+    const details = [];
+    for (let index = 0; index < ids.length; index += 6) {
+      const batch = await Promise.all(ids.slice(index, index + 6).map(async (id) => (await api(`/api/bookmarks/${id}`)).bookmark));
+      details.push(...batch);
+    }
+    const drafts = details.map((bookmark) => ({
+      title: bookmark.title,
+      url: bookmark.url,
+      categoryName: bookmark.categoryName,
+      tags: normalizeExportTags(bookmark.tags),
+      markdown: bookmark.markdown || '',
+      fetchedAt: bookmark.fetchedAt || '',
+    }));
+    downloadMarkdownFile(buildBulkExportFilename(), buildBulkExportMarkdown(drafts));
+    toast(`已导出 ${drafts.length} 条收藏`, 'success');
+  } catch (error) {
+    toast(`批量导出失败：${error.message}`, 'error');
+  } finally {
+    setBulkBusy(false);
+  }
+}
+
+/** 根据搜索、分类、标签和阅读状态筛选条件拉取收藏列表。 */
+async function loadBookmarks({ resetSelection = false } = {}) {
+  if (resetSelection) clearBookmarkSelection();
   const params = new URLSearchParams();
   const q = $('#searchInput').value.trim();
   const category = $('#categoryFilter').value;
@@ -662,6 +848,8 @@ async function loadBookmarks() {
   if (focus === 'pinned') params.set('pinned', 'true');
   const payload = await api(`/api/bookmarks?${params.toString()}`);
   state.bookmarks = payload.bookmarks;
+  const visibleIds = new Set(state.bookmarks.map((bookmark) => bookmark.id));
+  state.selectedBookmarkIds = new Set([...state.selectedBookmarkIds].filter((id) => visibleIds.has(id)));
   renderBookmarkList();
 }
 
@@ -684,6 +872,7 @@ function renderBookmarkList() {
   const list = $('#bookmarkList');
   list.replaceChildren();
   $('#bookmarkCount').textContent = `${state.bookmarks.length} 条`;
+  updateBulkToolbar();
   if (!state.bookmarks.length) {
     const empty = document.createElement('div');
     empty.className = 'list-empty';
@@ -694,6 +883,16 @@ function renderBookmarkList() {
   for (const bookmark of state.bookmarks) {
     const row = document.createElement('div');
     row.className = 'bookmark-item-row';
+    const selectLabel = document.createElement('label');
+    selectLabel.className = 'bookmark-select-control';
+    selectLabel.title = `选择收藏：${bookmark.title || bookmark.url}`;
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = state.selectedBookmarkIds.has(bookmark.id);
+    checkbox.setAttribute('aria-label', `选择收藏：${bookmark.title || bookmark.url}`);
+    checkbox.addEventListener('click', (event) => event.stopPropagation());
+    checkbox.addEventListener('change', (event) => toggleBookmarkSelection(bookmark.id, event.target.checked));
+    selectLabel.append(checkbox);
     const button = document.createElement('button');
     button.type = 'button';
     button.className = `bookmark-item${state.selectedId === bookmark.id ? ' is-selected' : ''}`;
@@ -732,7 +931,7 @@ function renderBookmarkList() {
     const starButton = createFlagButton('star', bookmark.isStarred, `切换星标：${bookmark.title || bookmark.url}`, () => updateBookmarkFlags(bookmark, { isStarred: !bookmark.isStarred }));
     const pinButton = createFlagButton('pin', bookmark.isPinned, `切换置顶：${bookmark.title || bookmark.url}`, () => updateBookmarkFlags(bookmark, { isPinned: !bookmark.isPinned }));
     actions.append(statusSelect, starButton, pinButton);
-    row.append(button, actions);
+    row.append(selectLabel, button, actions);
     list.append(row);
   }
 }
@@ -1055,14 +1254,46 @@ function bindEvents() {
     setAuthMode('login');
   });
   $('#themeToggle').addEventListener('click', () => applyTheme(state.theme === 'dark' ? 'light' : 'dark', true));
-  $('#categoryFilter').addEventListener('change', () => loadBookmarks().catch((error) => toast(error.message, 'error')));
-  $('#tagFilter').addEventListener('change', () => loadBookmarks().catch((error) => toast(error.message, 'error')));
-  $('#statusFilter').addEventListener('change', () => loadBookmarks().catch((error) => toast(error.message, 'error')));
-  $('#bookmarkFocusFilter').addEventListener('change', () => loadBookmarks().catch((error) => toast(error.message, 'error')));
+  $('#categoryFilter').addEventListener('change', () => loadBookmarks({ resetSelection: true }).catch((error) => toast(error.message, 'error')));
+  $('#tagFilter').addEventListener('change', () => loadBookmarks({ resetSelection: true }).catch((error) => toast(error.message, 'error')));
+  $('#statusFilter').addEventListener('change', () => loadBookmarks({ resetSelection: true }).catch((error) => toast(error.message, 'error')));
+  $('#bookmarkFocusFilter').addEventListener('change', () => loadBookmarks({ resetSelection: true }).catch((error) => toast(error.message, 'error')));
   $('#searchInput').addEventListener('input', () => {
     window.clearTimeout(state.searchTimer);
+    clearBookmarkSelection();
     state.searchTimer = window.setTimeout(() => loadBookmarks().catch((error) => toast(error.message, 'error')), 250);
   });
+  $('#selectAllBookmarks').addEventListener('change', (event) => toggleAllVisibleBookmarks(event.target.checked));
+  $('#clearSelectionButton').addEventListener('click', () => clearBookmarkSelection());
+  $('#bulkStatus').addEventListener('change', (event) => {
+    const value = event.target.value;
+    event.target.value = '';
+    if (value) void bulkUpdate({ status: value }, `已更新阅读状态为${BOOKMARK_STATUS_LABELS[value]}`);
+  });
+  $('#bulkCategory').addEventListener('change', (event) => {
+    const value = event.target.value;
+    event.target.value = '';
+    if (value) void bulkUpdate({ categoryId: Number(value) }, '已更新分类');
+  });
+  $('#bulkAddTagButton').addEventListener('click', () => openBulkTagDialog('add'));
+  $('#bulkRemoveTagButton').addEventListener('click', () => openBulkTagDialog('remove'));
+  $('#bulkStarButton').addEventListener('click', () => {
+    const ids = getSelectedBookmarkIds();
+    const shouldRemove = ids.length > 0 && state.bookmarks.filter((bookmark) => ids.includes(bookmark.id)).every((bookmark) => bookmark.isStarred);
+    void bulkUpdate({ isStarred: !shouldRemove }, shouldRemove ? '已取消星标' : '已标记星标');
+  });
+  $('#bulkPinButton').addEventListener('click', () => {
+    const ids = getSelectedBookmarkIds();
+    const shouldRemove = ids.length > 0 && state.bookmarks.filter((bookmark) => ids.includes(bookmark.id)).every((bookmark) => bookmark.isPinned);
+    void bulkUpdate({ isPinned: !shouldRemove }, shouldRemove ? '已取消置顶' : '已设为置顶');
+  });
+  $('#bulkExportButton').addEventListener('click', exportSelectedMarkdown);
+  $('#bulkDeleteButton').addEventListener('click', bulkDeleteBookmarks);
+  $('#bulkTagForm').addEventListener('submit', (event) => {
+    event.preventDefault();
+    void submitBulkTags();
+  });
+  $('#bulkTagCancelButton').addEventListener('click', () => $('#bulkTagDialog')?.close());
   $('#saveButton').addEventListener('click', saveBookmark);
   $('#exportButton').addEventListener('click', exportMarkdown);
   $('#exportDirectoryButton').addEventListener('click', selectExportDirectory);
@@ -1110,5 +1341,5 @@ if (typeof document !== 'undefined') {
 
 // 纯函数通过 CommonJS 暴露给 Node 测试，浏览器直接运行时不会产生额外行为。
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { normalizeExportTags, buildExportMarkdown, buildExportFilename };
+  module.exports = { normalizeExportTags, buildExportMarkdown, buildExportFilename, buildBulkExportMarkdown, buildBulkExportFilename };
 }
