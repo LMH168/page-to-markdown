@@ -7,7 +7,7 @@
 
 ## 当前版本
 
-当前实现为多用户 Web 应用 MVP：支持邀请码注册、私有收藏、分类、标签、关键词搜索、正文提取和 Markdown 阅读。浏览器插件、HTTPS 和自动备份暂不包含在本版本中。生产部署由 Issue #7、Issue #9 的 GitHub Actions、GHCR、Docker Compose 和 ECS self-hosted Runner 流程负责。
+当前实现为多用户 Web 应用 MVP：支持邀请码注册、私有收藏、分类、标签、关键词搜索、正文提取和 Markdown 阅读。搜索框还支持 `tag:AI`、`category:技术开发`、`status:unread`、`is:starred`、`is:pinned` 等结构化条件，以及 `category:"AI / 机器学习"` 这样的带空格分类值。浏览器插件、HTTPS 和自动备份暂不包含在本版本中。生产部署由 Issue #7、Issue #9 的 GitHub Actions、GHCR、Docker Compose 和 ECS self-hosted Runner 流程负责。
 
 ## 本地开发
 

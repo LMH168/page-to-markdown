@@ -15,9 +15,13 @@ const {
   ensurePresetCategories,
   ensurePresetCategoriesForAllUsers,
   BOOKMARK_STATUSES,
+  isFts5Available,
+  syncBookmarkSearchIndex,
+  removeBookmarkSearchIndex,
 } = require('./db');
 const { classifyBookmark } = require('./categorizer');
 const { FetchError, fetchAndExtract, normalizeUrl } = require('./fetcher');
+const { SearchQueryError, parseSearchQuery, buildFtsQuery } = require('./search');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const SESSION_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
@@ -220,11 +224,143 @@ function applyBulkTagChanges(db, bookmarkId, currentTags, addTags, removeTags) {
   insertTags(db, bookmarkId, nextTags);
 }
 
+/** 解析列表接口中的布尔筛选参数，非法值统一返回稳定校验错误。 */
+function parseBookmarkFilterBoolean(value, fieldName) {
+  if (value === undefined || value === null || value === '') return null;
+  if (value === 'true') return 1;
+  if (value === 'false') return 0;
+  throw new ValidationError(`${fieldName}筛选参数不合法`, 'INVALID_BOOKMARK_FLAG');
+}
+
+/** 将结构化分类名称解析为当前用户的分类 ID，避免通过分类名跨用户泄露资源。 */
+function resolveSearchCategoryIds(db, userId, names) {
+  const ids = [];
+  for (const name of names) {
+    const category = db.prepare('SELECT id FROM categories WHERE user_id = ? AND name = ? COLLATE NOCASE').get(userId, name);
+    if (!category) throw new ValidationError('分类不存在或无权访问', 'CATEGORY_NOT_FOUND');
+    ids.push(Number(category.id));
+  }
+  return ids;
+}
+
+/**
+ * 构造搜索基础条件，并把结构化语法转换成参数绑定 SQL。
+ * 普通关键词的 FTS 和 LIKE 查询在此基础条件之上合并，始终保留当前用户隔离。
+ */
+function buildBookmarkSearchPlan(db, userId, query, queryParams = {}) {
+  const parsed = parseSearchQuery(query);
+  const conditions = ['b.user_id = ?'];
+  const params = [userId];
+
+  if (queryParams.category !== undefined && queryParams.category !== '') {
+    if (!/^\d+$/u.test(String(queryParams.category))) throw new ValidationError('分类筛选参数不合法', 'INVALID_CATEGORY');
+    const categoryId = Number(queryParams.category);
+    if (!Number.isSafeInteger(categoryId) || categoryId < 1) throw new ValidationError('分类筛选参数不合法', 'INVALID_CATEGORY');
+    if (!db.prepare('SELECT id FROM categories WHERE id = ? AND user_id = ?').get(categoryId, userId)) throw new ValidationError('分类不存在或无权访问', 'CATEGORY_NOT_FOUND');
+    conditions.push('b.category_id = ?');
+    params.push(categoryId);
+  }
+
+  if (queryParams.tag !== undefined && queryParams.tag !== '') {
+    conditions.push('EXISTS (SELECT 1 FROM bookmark_tags filter_tags WHERE filter_tags.bookmark_id = b.id AND lower(filter_tags.tag) = ?)');
+    params.push(String(queryParams.tag).trim().normalize('NFC').toLowerCase());
+  }
+
+  const status = queryParams.status ? validateBookmarkStatus(queryParams.status) : null;
+  if (status) {
+    conditions.push('b.status = ?');
+    params.push(status);
+  }
+  const starred = parseBookmarkFilterBoolean(queryParams.starred, '星标');
+  const pinned = parseBookmarkFilterBoolean(queryParams.pinned, '置顶');
+  if (starred !== null) {
+    conditions.push('b.is_starred = ?');
+    params.push(starred);
+  }
+  if (pinned !== null) {
+    conditions.push('b.is_pinned = ?');
+    params.push(pinned);
+  }
+
+  const structuredCategoryIds = resolveSearchCategoryIds(db, userId, parsed.categories);
+  if (structuredCategoryIds.length) {
+    conditions.push(`b.category_id IN (${structuredCategoryIds.map(() => '?').join(', ')})`);
+    params.push(...structuredCategoryIds);
+  }
+  if (parsed.tags.length) {
+    for (const tag of parsed.tags) {
+      conditions.push('EXISTS (SELECT 1 FROM bookmark_tags structured_tags WHERE structured_tags.bookmark_id = b.id AND lower(structured_tags.tag) = ?)');
+      params.push(tag.toLowerCase());
+    }
+  }
+  if (parsed.statuses.length) {
+    conditions.push(`b.status IN (${parsed.statuses.map(() => '?').join(', ')})`);
+    params.push(...parsed.statuses);
+  }
+  if (parsed.isStarred !== null) {
+    conditions.push('b.is_starred = ?');
+    params.push(parsed.isStarred);
+  }
+  if (parsed.isPinned !== null) {
+    conditions.push('b.is_pinned = ?');
+    params.push(parsed.isPinned);
+  }
+
+  return { userId, parsed, conditions, params };
+}
+
+/** 组合 FTS 和 LIKE 结果，并在 FTS 查询异常时自动重试纯 LIKE 路径。 */
+function loadBookmarkSearchResults(db, plan) {
+  const execute = (useFts) => {
+    const { userId, parsed, conditions, params } = plan;
+    const finalConditions = [...conditions];
+    const finalParams = [...params];
+    if (parsed.textTokens.length) {
+      const likeConditions = [];
+      const likeParams = [];
+      for (const token of parsed.textTokens) {
+        const search = `%${token.toLowerCase()}%`;
+        likeConditions.push(`(lower(b.title) LIKE ? OR lower(b.url) LIKE ? OR lower(b.markdown) LIKE ? OR EXISTS (
+          SELECT 1 FROM bookmark_tags like_tags WHERE like_tags.bookmark_id = b.id AND lower(like_tags.tag) LIKE ?
+        ))`);
+        likeParams.push(search, search, search, search);
+      }
+      const likeSql = `(${likeConditions.join(' AND ')})`;
+      if (useFts) {
+        finalConditions.push(`(EXISTS (
+          SELECT 1 FROM bookmark_search
+          WHERE bookmark_id = b.id AND user_id = ? AND bookmark_search MATCH ?
+        ) OR ${likeSql})`);
+        finalParams.push(userId, buildFtsQuery(parsed.textTokens), ...likeParams);
+      } else {
+        finalConditions.push(likeSql);
+        finalParams.push(...likeParams);
+      }
+    }
+    return db.prepare(`
+      SELECT DISTINCT b.*, c.name AS category_name, c.preset_key AS category_preset_key
+      FROM bookmarks b
+      JOIN categories c ON c.id = b.category_id
+      WHERE ${finalConditions.join(' AND ')}
+      ORDER BY b.is_pinned DESC, b.updated_at DESC
+      LIMIT 100
+    `).all(...finalParams).map((row) => serializeBookmark(db, row));
+  };
+
+  if (!plan.parsed.textTokens.length || !isFts5Available(db)) return execute(false);
+  try {
+    return execute(true);
+  } catch (error) {
+    console.warn(`[search] FTS5 查询失败，将使用 LIKE 搜索：${error.message}`);
+    return execute(false);
+  }
+}
+
 /**
  * 创建应用实例，测试和正式服务都通过此函数注入数据库及抓取依赖。
  */
 function createApp(options = {}) {
-  const db = options.db || createDatabase(options.dbPath || process.env.DB_PATH || './data/app.sqlite');
+  const db = options.db || createDatabase(options.dbPath || process.env.DB_PATH || './data/app.sqlite', options.dbOptions || {});
   // 服务启动时只为尚未初始化的历史用户补齐分类，避免恢复用户主动删除的预置分类。
   ensurePresetCategoriesForAllUsers(db);
   const sessionPath = options.sessionDbPath || process.env.SESSION_DB_PATH || './data/sessions.sqlite';
@@ -403,35 +539,16 @@ function createApp(options = {}) {
     }
   });
 
-  app.get('/api/bookmarks', requireAuth, (req, res) => {
-    const q = String(req.query.q || '').trim().toLowerCase();
-    const categoryId = req.query.category ? Number(req.query.category) : null;
-    const tag = String(req.query.tag || '').trim().toLowerCase();
-    const status = req.query.status ? validateBookmarkStatus(req.query.status) : null;
-    const starred = req.query.starred === undefined || req.query.starred === '' ? null : req.query.starred === 'true' ? 1 : req.query.starred === 'false' ? 0 : null;
-    const pinned = req.query.pinned === undefined || req.query.pinned === '' ? null : req.query.pinned === 'true' ? 1 : req.query.pinned === 'false' ? 0 : null;
-    if (req.query.starred !== undefined && starred === null) return sendError(res, 422, 'INVALID_BOOKMARK_FLAG', '星标筛选参数不合法');
-    if (req.query.pinned !== undefined && pinned === null) return sendError(res, 422, 'INVALID_BOOKMARK_FLAG', '置顶筛选参数不合法');
-    const search = `%${q}%`;
-    const rows = db.prepare(`
-      SELECT DISTINCT b.*, c.name AS category_name, c.preset_key AS category_preset_key
-      FROM bookmarks b
-      JOIN categories c ON c.id = b.category_id
-      WHERE b.user_id = ?
-        AND (? = '' OR lower(b.title) LIKE ? OR lower(b.url) LIKE ? OR lower(b.markdown) LIKE ? OR EXISTS (
-          SELECT 1 FROM bookmark_tags search_tags WHERE search_tags.bookmark_id = b.id AND lower(search_tags.tag) LIKE ?
-        ))
-        AND (? IS NULL OR b.category_id = ?)
-        AND (? = '' OR EXISTS (
-          SELECT 1 FROM bookmark_tags filter_tags WHERE filter_tags.bookmark_id = b.id AND lower(filter_tags.tag) = ?
-        ))
-        AND (? IS NULL OR b.status = ?)
-        AND (? IS NULL OR b.is_starred = ?)
-        AND (? IS NULL OR b.is_pinned = ?)
-      ORDER BY b.is_pinned DESC, b.updated_at DESC
-      LIMIT 100
-    `).all(req.session.userId, q, search, search, search, search, categoryId, categoryId, tag, tag, status, status, starred, starred, pinned, pinned);
-    return res.json({ bookmarks: rows.map((row) => serializeBookmark(db, row)) });
+  app.get('/api/bookmarks', requireAuth, (req, res, next) => {
+    try {
+      const plan = buildBookmarkSearchPlan(db, req.session.userId, req.query.q || '', req.query);
+      return res.json({ bookmarks: loadBookmarkSearchResults(db, plan) });
+    } catch (error) {
+      if (error instanceof SearchQueryError || error instanceof ValidationError) {
+        return sendError(res, 422, error.code, error.message);
+      }
+      return next(error);
+    }
   });
 
   app.post('/api/bookmarks', requireAuth, async (req, res, next) => {
@@ -476,6 +593,7 @@ function createApp(options = {}) {
         `).run(req.session.userId, category.id, url, normalizedUrl, title, markdown, fetchStatus, fetchError, fetchedAt, now, now);
         const bookmarkId = Number(result.lastInsertRowid);
         insertTags(db, bookmarkId, tags);
+        syncBookmarkSearchIndex(db, bookmarkId);
         return findBookmark(db, req.session.userId, bookmarkId);
       });
       const created = create();
@@ -527,6 +645,7 @@ function createApp(options = {}) {
           if (changes.addTags !== undefined || changes.removeTags !== undefined) {
             applyBulkTagChanges(db, row.id, readTags.all(row.id).map((tag) => tag.tag), addTags, removeTags);
           }
+          syncBookmarkSearchIndex(db, row.id);
         }
         return rows.length;
       });
@@ -542,7 +661,8 @@ function createApp(options = {}) {
     try {
       const ids = normalizeBulkBookmarkIds(req.body?.ids);
       const remove = db.transaction(() => {
-        getUserBookmarksByIds(db, req.session.userId, ids);
+        const rows = getUserBookmarksByIds(db, req.session.userId, ids);
+        for (const row of rows) removeBookmarkSearchIndex(db, row.id);
         return db.prepare(`DELETE FROM bookmarks WHERE user_id = ? AND id IN (${buildPlaceholders(ids)})`).run(req.session.userId, ...ids).changes;
       });
       return res.json({ deleted: remove() });
@@ -576,6 +696,7 @@ function createApp(options = {}) {
         db.prepare('UPDATE bookmarks SET title = ?, markdown = ?, category_id = ?, status = ?, is_starred = ?, is_pinned = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(title, markdown, category.id, status, isStarred ? 1 : 0, isPinned ? 1 : 0, new Date().toISOString(), bookmarkId, req.session.userId);
         db.prepare('DELETE FROM bookmark_tags WHERE bookmark_id = ?').run(bookmarkId);
         insertTags(db, bookmarkId, tags);
+        syncBookmarkSearchIndex(db, bookmarkId);
         return findBookmark(db, req.session.userId, bookmarkId);
       });
       return res.json({ bookmark: serializeBookmark(db, update(), true) });
@@ -612,7 +733,11 @@ function createApp(options = {}) {
   });
 
   app.delete('/api/bookmarks/:id', requireAuth, (req, res) => {
-    const result = db.prepare('DELETE FROM bookmarks WHERE id = ? AND user_id = ?').run(Number(req.params.id), req.session.userId);
+    const bookmarkId = Number(req.params.id);
+    const current = findBookmark(db, req.session.userId, bookmarkId);
+    if (!current) return sendError(res, 404, 'BOOKMARK_NOT_FOUND', '收藏不存在或无权访问');
+    removeBookmarkSearchIndex(db, bookmarkId);
+    const result = db.prepare('DELETE FROM bookmarks WHERE id = ? AND user_id = ?').run(bookmarkId, req.session.userId);
     if (!result.changes) return sendError(res, 404, 'BOOKMARK_NOT_FOUND', '收藏不存在或无权访问');
     return res.status(204).end();
   });
@@ -625,6 +750,7 @@ function createApp(options = {}) {
       try {
         const result = await fetchPage(current.url);
         db.prepare('UPDATE bookmarks SET title = ?, markdown = ?, fetch_status = ?, fetch_error = ?, fetched_at = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(result.title, result.markdown, 'success', '', new Date().toISOString(), new Date().toISOString(), bookmarkId, req.session.userId);
+        syncBookmarkSearchIndex(db, bookmarkId);
       } catch (error) {
         const status = error instanceof FetchError && ['INVALID_URL', 'INVALID_PROTOCOL', 'PRIVATE_HOST', 'PRIVATE_IP', 'DNS_FAILED'].includes(error.code) ? 422 : 200;
         db.prepare('UPDATE bookmarks SET fetch_status = ?, fetch_error = ?, updated_at = ? WHERE id = ? AND user_id = ?').run('failed', error.message || '网页抓取失败', new Date().toISOString(), bookmarkId, req.session.userId);
